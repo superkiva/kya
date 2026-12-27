@@ -1,0 +1,24 @@
+{
+  "id": "/",
+  "name": "KYA · KivaYulor Agent",
+  "short_name": "KYA",
+  "description": "KYA (KivaYulor Agent) — Self-hosted multi-engine AI agent workspace powered by open-source Yulor.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#061A14",
+  "theme_color": "#061A14",
+  "icons": [
+    {
+      "src": "/yulor-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/yulor-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

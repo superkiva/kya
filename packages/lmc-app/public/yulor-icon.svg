@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="kyaStroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <filter id="kyaGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="7" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="512" height="512" fill="#061A14"/>
+  <g filter="url(#kyaGlow)" fill="none" stroke="url(#kyaStroke)" stroke-width="18" stroke-linejoin="miter" stroke-linecap="square">
+    <!-- Left vertical double-line stem -->
+    <path d="M132 108 H184 V404 H132 Z"/>
+    <!-- Right double-line chevron arms -->
+    <path d="M214 256 L338 108 H398 L268 258 L398 404 H338 L214 256 Z"/>
+  </g>
+  <circle cx="378" cy="256" r="22" fill="#22D3EE" filter="url(#kyaGlow)"/>
+</svg>
