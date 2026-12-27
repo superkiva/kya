@@ -1,0 +1,1657 @@
+import { assertSessionReconnectAvailable } from '@/daemon/controlClient';
+import { SessionOwnershipConflict } from '@/daemon/sessionOwnership';
+/**
+ * Agy Session Runner
+ *
+ * Entry point for agy (Antigravity CLI) agent sessions, following the runOpenClaw.ts
+ * pattern. The daemon spawns this as:
+ *   `node dist/index.mjs agy --happy-starting-mode remote --started-by daemon`
+ *
+ * This drives an AgyBackend that spawns structured `agy --print` per turn and
+ * forwards its AgentMessage stream through the
+ * same session pipeline used by the other backends.
+ */
+
+import { readFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import os from 'node:os';
+import { join } from 'node:path';
+import React from 'react';
+import { render, type Instance as InkInstance } from 'ink';
+import { ApiClient } from '@/api/api';
+import type { ApiSessionClient } from '@/api/apiSession';
+import { AcpSessionManager } from '@/agent/acp/AcpSessionManager';
+import type { SessionEnvelope } from 'lmc-wire';
+import { logger } from '@/ui/logger';
+import { attachQueuePublisher, applyQueueModeRequest, bindQueuedReportConsumer, registerQueueControlHandlers } from '@/utils/sessionQueueControl';
+import { readMessageIntent } from '@/utils/queueControlRequest';
+import { createAgyTurnQueue, resolveAgyTurnMode } from './turnQueue';
+import { Credentials, readSettings } from '@/persistence';
+import { initialMachineMetadata } from '@/daemon/run';
+import { createSessionMetadata } from '@/utils/createSessionMetadata';
+import { setupOfflineReconnection } from '@/utils/setupOfflineReconnection';
+import { notifyDaemonSessionStarted } from '@/daemon/controlClient';
+import type { Metadata, Session as ApiSession } from '@/api/types';
+import { UNKNOWN_RECONNECT_REVISION, refreshSessionRuntimeMetadata } from '@/utils/sessionRuntimeMetadata';
+import { consumePendingHandoff, createHandoffPort } from '@/utils/handoffPort';
+import { buildAutoTitleInstruction, shouldAutoTitleSession } from '@/modules/common/sessionAutoTitle';
+import { startSessionProgressMonitor } from '@/modules/diagnostics/noProgress';
+import { agySessionRefresh } from './sessionRefresh';
+import { clearStaleRefreshMetadata, shouldClearPendingRefreshOnExit } from '@/utils/refreshState';
+import { decodeBase64, encodeBase64 } from '@/api/encryption';
+import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
+import { connectionState } from '@/utils/serverConnectionErrors';
+import { MessageBuffer } from '@/ui/ink/messageBuffer';
+import { AgyDisplay } from '@/ui/ink/AgyDisplay';
+import type { AgentMessage } from '@/agent/core';
+import { normalizeRemotePermissionMode } from '@/claude/utils/permissionMode';
+import { AgyBackend } from './AgyBackend';
+import { inspectAgyCli } from './preflight';
+import { formatAgyStatusMessageText, isAgyTurnCancelledError } from './stream';
+import { getSharedRuntime } from '@/daemon/sharedRuntime';
+import {
+  migrateAgyConversationIfAbsent,
+  prepareAgySharedAccountIsolation,
+} from '@/daemon/sharedAccountIsolation';
+import { applySharedRuntimeProcessEnv } from '@/daemon/sharedUserEnv';
+import { createBoundLanWorkspacePromptTracker } from '@/daemon/boundLanWorkspace';
+import { createPeerSessionAwarenessPromptTracker, normalizeExcludedSessionIds } from '@/daemon/peerSessionAwareness';
+import {
+  applyLastKnownGoodMcpSnapshot,
+  applyManagedMarketplaceEnv,
+  clearLastKnownGoodMcpSnapshot,
+  createMarketplaceCatalogFreshnessTracker,
+  extractDirectSqlMcpServers,
+  fetchMarketplaceRuntimeBundleWithStatus,
+  loadLastKnownGoodMcpSnapshot,
+  materializeMarketplaceSkillsAndWorkflows,
+  publishMarketplaceSummaryToSession,
+  renderMarketplaceSessionPromptBlocks,
+  resolveGroupSafeMcpAccess,
+  saveLastKnownGoodMcpSnapshot,
+  syncOwnerAgyMarketplaceMcpConfig,
+} from '@/modules/marketplace/marketplaceRuntime';
+import {
+  startOwnerMarketplaceBlindProxy,
+  type OwnerMarketplaceBlindProxy,
+} from '@/modules/marketplace/blindMcpProxy';
+import {
+  resolveSharedAccountOverrideForSession,
+  startSharedAccountPolicyRuntime,
+} from '@/daemon/sharedAccountPolicyProxy';
+import { configuration } from '@/configuration';
+import { startHappyServer } from '@/claude/utils/startHappyServer';
+import { projectPath } from '@/projectPath';
+import { readModelCatalogs } from '@/runtime/modelCatalogCache';
+import { engineCapabilities } from '@/runtime/managedRuntime';
+import { discoverAgyModels } from './modelDiscovery';
+import { resolveAgySelection } from './modelSelection';
+import { watchSessionConfiguration, WorkerConfigValidationError } from '@/modules/orchestration/workerConfig';
+import { startAgentMail } from '@/modules/agentMail/agentMailLoop';
+import { createNativeScheduleTracker } from '@/modules/orchestration/workerAutoArchive';
+import { createWorkerFailureReporter } from '@/modules/orchestration/workerFailure';
+import { createWorkerUnreportedTurnGuard } from '@/modules/orchestration/workerUnreportedTurn';
+import { agyTurnUsage, createTaskMeter } from '@/modules/orchestration/meter';
+import { translateAgyAcpPermissionToMissionAction, type MissionGateController } from '@/modules/missions/missionGate';
+import {
+  attachLiveMissionRuntime,
+  createDynamicSessionMissionController,
+  isMissionDispatchedPrompt,
+  readMissionBirthFromEnv,
+  type DynamicSessionMissionController,
+  type LiveMissionRuntime,
+} from '@/modules/missions/liveMissionRuntime';
+import { deriveRoutineCoalesceKey } from '@/modules/yulor/routines';
+import { prepareAgyAttachmentParts, registerAgyAttachments } from './attachments';
+import { AgyContextUsageTracker } from './contextUsage';
+import { reportSessionRefreshFailure } from '@/codex/reportSessionRefreshFailure';
+import { isEngineAuthError, registerEngineAuth } from '@/utils/engineAuth';
+import { shouldArchiveEmptySessionOnExit } from '@/utils/emptySessionCleanup';
+
+export interface RunAgyOptions {
+  credentials: Credentials;
+  startedBy?: 'daemon' | 'terminal';
+  verbose?: boolean;
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+  resume?: string;
+}
+
+/**
+ * Format a mid-turn upstream retry error written to Antigravity's transcript.jsonl
+ * into a concise user-facing status notice so users are not left staring at a generic
+ * "no output for 5 minutes (possible SSH hang)" banner while agy retries silently.
+ */
+export function formatAgyUpstreamRetryNotice(rawError: string): string {
+  const normalized = rawError.replace(/\s+/g, ' ').trim();
+  const attemptMatch = normalized.match(/\battempt\s+(\d+)\b/i);
+  const attemptLabel = attemptMatch ? `（第 ${attemptMatch[1]} 次重试）` : '';
+
+  let summary: string;
+  if (/stream idle timeout/i.test(normalized)) {
+    summary = '上游流响应超时（5 分钟无返回，常见于出口上行较慢或单次上下文/图片体积较大）';
+  } else if (/use of closed network connection|broken pipe|\bEOF\b|ECONNRESET|connection reset/i.test(normalized)) {
+    summary = '上游网络连接中断（EOF / 连接重置）';
+  } else if (/\b503\b|\b429\b|UNAVAILABLE|overloaded|RESOURCE_EXHAUSTED/i.test(normalized)) {
+    summary = '上游模型服务繁忙或限流';
+  } else {
+    summary = normalized.slice(0, 200);
+  }
+
+  return `Antigravity 上游请求异常${attemptLabel}：${summary}。程序正在自动重试；如持续无响应，可点底部红色停止按钮中断，或新开会话减少上下文体积。`;
+}
+
+export class AgyRunnerShutdownPersistenceError extends Error {
+  readonly causeError: unknown;
+  readonly retryShutdown: () => Promise<{ refreshHandoff: boolean }>;
+
+  constructor(
+    causeError: unknown,
+    retryShutdown: () => Promise<{ refreshHandoff: boolean }>,
+  ) {
+    const detail = causeError instanceof Error ? causeError.message : String(causeError);
+    super(`Antigravity runner shutdown blocked on unacknowledged usage persistence: ${detail}`);
+    this.name = 'AgyRunnerShutdownPersistenceError';
+    this.causeError = causeError;
+    this.retryShutdown = retryShutdown;
+  }
+}
+
+export interface FinalizeAgyRunnerShutdownSession {
+  getMetadata?: () => Metadata | null | undefined;
+  updateMetadata: (
+    updater: (metadata: Metadata) => Metadata,
+    opts?: { strict?: boolean },
+  ) => Promise<void> | void;
+  sendSessionDeath: () => void;
+  flush: () => Promise<void>;
+  close: () => Promise<void>;
+}
+
+export interface FinalizeAgyRunnerShutdownParams {
+  backend: Pick<
+    AgyBackend,
+    | 'dispose'
+    | 'offMessage'
+    | 'transferUnpersistedHandoffs'
+    | 'hasUnconfirmedChildExit'
+    | 'hasUnpersistedCloseState'
+  >;
+  onBackendMessage: (msg: AgentMessage) => void;
+  getSession: () => FinalizeAgyRunnerShutdownSession;
+  persistFallbackHandoff?: (
+    conversationId: string,
+    serializedHandoff: string | null,
+  ) => Promise<void>;
+  archiveRequested: boolean;
+  archiveReason?: string;
+  refreshHandoff: boolean;
+  ownershipLost?: boolean;
+  onAfterBackendSettled?: () => void;
+}
+
+export async function finalizeAgyRunnerShutdown(
+  params: FinalizeAgyRunnerShutdownParams,
+): Promise<{ refreshHandoff: boolean }> {
+  let effectiveRefreshHandoff = params.refreshHandoff;
+  let disposeError: unknown = null;
+
+  try {
+    await params.backend.dispose();
+  } catch (firstErr) {
+    disposeError = firstErr;
+    if (params.backend.hasUnconfirmedChildExit) {
+      effectiveRefreshHandoff = false;
+      logger.debug('[agy] Backend dispose failed with unconfirmed child exit:', firstErr);
+    }
+
+    if (params.backend.hasUnpersistedCloseState || !params.backend.hasUnconfirmedChildExit) {
+      try {
+        await params.backend.dispose();
+        disposeError = null;
+      } catch (retryErr) {
+        disposeError = retryErr;
+        if (params.backend.hasUnconfirmedChildExit) {
+          effectiveRefreshHandoff = false;
+        }
+        let transferred = false;
+        if (!params.backend.hasUnconfirmedChildExit && params.persistFallbackHandoff) {
+          try {
+            transferred = await params.backend.transferUnpersistedHandoffs(
+              params.persistFallbackHandoff,
+            );
+          } catch (transferErr) {
+            logger.debug('[agy] Fallback usage handoff transfer failed:', transferErr);
+            transferred = false;
+          }
+        }
+        if (transferred) {
+          disposeError = null;
+        } else if (
+          params.backend.hasUnpersistedCloseState ||
+          !params.backend.hasUnconfirmedChildExit
+        ) {
+          // Do NOT detach `onBackendMessage` or close `session` while required usage
+          // persistence/transfer remains unacknowledged; keep the live owner retryable!
+          throw new AgyRunnerShutdownPersistenceError(retryErr, () =>
+            finalizeAgyRunnerShutdown({
+              ...params,
+              refreshHandoff: effectiveRefreshHandoff,
+            }),
+          );
+        }
+      }
+    }
+  }
+
+  params.backend.offMessage(params.onBackendMessage);
+  params.onAfterBackendSettled?.();
+
+  const currentSession = params.getSession();
+  try {
+    // Backend failure or normal shutdown must not archive a session.
+    const currentMeta = currentSession.getMetadata?.();
+    const clearPendingRefresh = !disposeError && shouldClearPendingRefreshOnExit(currentMeta, {
+      refreshHandoff: effectiveRefreshHandoff,
+      archiveRequested: params.archiveRequested,
+      ownershipLost: params.ownershipLost,
+    });
+    if ((params.archiveRequested || clearPendingRefresh) && !disposeError) {
+      await currentSession.updateMetadata((currentMetadata) => {
+        const shouldClearNow = shouldClearPendingRefreshOnExit(currentMetadata, {
+          refreshHandoff: effectiveRefreshHandoff,
+          archiveRequested: params.archiveRequested,
+          ownershipLost: params.ownershipLost,
+        });
+        const base = shouldClearNow
+          ? clearStaleRefreshMetadata(currentMetadata, { clearPendingHandoff: params.archiveRequested })
+          : currentMetadata;
+        if (!params.archiveRequested) return base;
+        return {
+          ...base,
+          lifecycleState: 'archived',
+          lifecycleStateSince: Date.now(),
+          archivedBy: 'cli',
+          archiveReason: params.archiveReason ?? 'User terminated',
+        };
+      });
+    }
+    if (!disposeError) {
+      currentSession.sendSessionDeath();
+    }
+    await currentSession.flush();
+    await currentSession.close();
+  } catch (error) {
+    logger.debug('[agy] Session close failed:', error);
+  }
+
+  if (disposeError) {
+    throw disposeError;
+  }
+
+  return { refreshHandoff: effectiveRefreshHandoff };
+}
+
+export async function runAgy(opts: RunAgyOptions): Promise<'stopped' | 'refresh-handoff' | 'killed' | 'crashed'> {
+  const cliInfo = inspectAgyCli();
+  if (!cliInfo.readyForSignIn) throw new Error('Antigravity CLI is missing or incompatible. Install the current official CLI and run lmc agy --check.');
+  let modelCatalog = readModelCatalogs().agy;
+  const currentCatalog = () => {
+    const cached = readModelCatalogs().agy;
+    if (cached && !cached.stale && cached.capturedAt > (modelCatalog?.capturedAt ?? 0)) modelCatalog = cached;
+    return modelCatalog;
+  };
+  let initialSelection;
+  try { initialSelection = resolveAgySelection(opts.model, opts.effort, modelCatalog); }
+  catch {
+    modelCatalog = await discoverAgyModels();
+    initialSelection = resolveAgySelection(opts.model, opts.effort, modelCatalog);
+  }
+  const verbose = opts.verbose === true;
+  const sessionTag = randomUUID();
+  connectionState.setBackend('agy');
+
+  const log = (msg: string) => {
+    logger.debug(`[agy] ${msg}`);
+    if (verbose) {
+      console.log(`[agy] ${msg}`);
+    }
+  };
+
+  const api = await ApiClient.create(opts.credentials);
+  const settings = await readSettings();
+  if (!settings?.machineId) {
+    throw new Error('No machine ID found in settings');
+  }
+
+  // Overlap Marketplace bundle fetch with machine/session/daemon startup round-trips.
+  // Strict shared-member isolation: NEVER prefetch with the owner's token when a legacy
+  // shared-account override exists for the reconnecting session.
+  const startupSharedRuntime = getSharedRuntime();
+  const startupReconnectId = process.env.HAPPY_RECONNECT_SESSION_ID;
+  const startupPreOverrideAccountId = !startupSharedRuntime
+    ? resolveSharedAccountOverrideForSession(startupReconnectId, configuration.lmcHomeDir)
+    : null;
+  const prefetchedMarketplaceToken = startupSharedRuntime
+    ? startupSharedRuntime.token
+    : (startupPreOverrideAccountId ? null : opts.credentials.token);
+  const prefetchedMarketplacePromise = prefetchedMarketplaceToken
+    ? fetchMarketplaceRuntimeBundleWithStatus(prefetchedMarketplaceToken).catch(() => ({ bundle: null, fetchFailed: true }))
+    : null;
+
+  await api.getOrCreateMachine({
+    machineId: settings.machineId,
+    metadata: initialMachineMetadata,
+  });
+
+  const forkedFromSessionId = process.env.HAPPY_FORKED_FROM_SESSION_ID;
+  const forkedFromMessageId = process.env.HAPPY_FORKED_FROM_MESSAGE_ID;
+  const isSideChat = process.env.HAPPY_SIDE_CHAT === '1';
+  const forkAgyConversationId = process.env.HAPPY_FORK_AGY_CONVERSATION_ID;
+  const initialResumeConversationId = opts.resume ?? forkAgyConversationId;
+  const missionBirth = readMissionBirthFromEnv();
+
+  const { state, metadata } = createSessionMetadata({
+    flavor: 'agy',
+    machineId: settings.machineId,
+    startedBy: opts.startedBy,
+    ...(forkedFromSessionId ? { parentSessionId: forkedFromSessionId } : {}),
+    ...(forkedFromMessageId ? { forkedFromMessageId } : {}),
+    ...(isSideChat ? { isSideChat: true } : {}),
+  });
+  metadata.agentBuild = createHash('sha256').update(readFileSync(join(projectPath(), 'dist', 'index.mjs'))).digest('hex');
+  metadata.modelMode = initialSelection.model;
+  metadata.effortLevel = initialSelection.effort;
+  metadata.permissionMode = normalizeRemotePermissionMode(opts.permissionMode) ?? 'default';
+  metadata.sessionCapabilities = engineCapabilities('agy');
+  if (missionBirth) {
+    metadata.missionId = missionBirth.missionId;
+    metadata.missionGated = true;
+  }
+  if (initialResumeConversationId) {
+    metadata.agyConversationId = initialResumeConversationId;
+  }
+  const reconnectId = process.env.HAPPY_RECONNECT_SESSION_ID;
+    if (reconnectId) await assertSessionReconnectAvailable(reconnectId);
+  const key = process.env.HAPPY_RECONNECT_ENCRYPTION_KEY;
+  const variant = process.env.HAPPY_RECONNECT_ENCRYPTION_VARIANT;
+  let response: ApiSession | null;
+  if (reconnectId) {
+    if (!key || (variant !== 'legacy' && variant !== 'dataKey')) throw new Error('Invalid session reconnect identity');
+    response = { id: reconnectId, seq: Number(process.env.HAPPY_RECONNECT_SEQ ?? 0), metadata,
+      metadataVersion: UNKNOWN_RECONNECT_REVISION, agentState: state, agentStateVersion: UNKNOWN_RECONNECT_REVISION,
+      encryptionKey: decodeBase64(key), encryptionVariant: variant };
+  } else response = await api.getOrCreateSession({ tag: sessionTag, metadata, state });
+  if (response) {
+    log(`Happy Session ID: ${response.id}`);
+  }
+
+  if (response) {
+    try {
+      await notifyDaemonSessionStarted(response.id, metadata, {
+        encryptionKey: encodeBase64(response.encryptionKey),
+        encryptionVariant: response.encryptionVariant,
+        seq: response.seq,
+        metadataVersion: response.metadataVersion,
+        agentStateVersion: response.agentStateVersion,
+      });
+    } catch (error) {
+        if (error instanceof SessionOwnershipConflict) throw error;
+      logger.debug('[agy] Failed to report session to daemon:', error);
+    }
+  }
+
+  let session: ApiSessionClient;
+  let checkAuthentication: ReturnType<typeof registerEngineAuth>;
+  const { session: initialSession, reconnectionHandle } = setupOfflineReconnection({
+    api,
+    sessionTag,
+    metadata,
+    state,
+    response,
+    onSessionSwap: (newSession) => {
+      session = newSession;
+      checkAuthentication = registerEngineAuth(newSession, 'agy', process.cwd());
+      void session.updateMetadata(m => ({ ...m, sessionCapabilities: { ...metadata.sessionCapabilities!, refresh: false, engineHandoff: false, cancelRefresh: false } }));
+    },
+  });
+  session = initialSession;
+  checkAuthentication = registerEngineAuth(session, 'agy', process.cwd());
+  const refreshCursor = process.env.HAPPY_REFRESH_RECEIVE_SEQ;
+  const isRefreshRelaunch = refreshCursor !== undefined;
+  if (reconnectId) {
+    session.suppressNextArchiveSignal();
+    if (isRefreshRelaunch) session.resumeIncomingMessagesFrom(Number(refreshCursor));
+    else session.skipExistingMessages();
+    await session.updateMetadata(m => {
+      const switched = m.flavor !== undefined && m.flavor !== 'agy';
+      const nextModelMode = switched || opts.model
+        ? metadata.modelMode
+        : (m.modelMode ?? metadata.modelMode);
+      const nextEffortLevel = switched || opts.effort
+        ? metadata.effortLevel
+        : (opts.model && opts.model !== m.modelMode
+          ? metadata.effortLevel
+          : (m.effortLevel !== undefined ? m.effortLevel : metadata.effortLevel));
+      const nextPermissionMode = switched || opts.permissionMode
+        ? metadata.permissionMode
+        : (m.permissionMode ?? metadata.permissionMode);
+      return {
+        ...refreshSessionRuntimeMetadata(m, metadata),
+        sessionCapabilities: metadata.sessionCapabilities,
+        agentBuild: metadata.agentBuild,
+        modelMode: nextModelMode,
+        effortLevel: nextEffortLevel,
+        permissionMode: nextPermissionMode,
+        sessionConfigState: isRefreshRelaunch ? 'verifying' : 'applied',
+        sessionConfigError: undefined,
+        sessionConfigErrorKind: undefined,
+        sessionConfigStage: undefined,
+        ...(isRefreshRelaunch
+          ? { sessionConfigUpdatedAt: Date.now() }
+          : { sessionConfigRequestedAt: undefined }),
+        lifecycleState: 'running',
+        archivedBy: undefined,
+      };
+    });
+  }
+  session.setOwnerMachineId(metadata.machineId);
+
+
+  const sessionManager = new AcpSessionManager();
+  const messageQueue = createAgyTurnQueue();
+  attachQueuePublisher(messageQueue, session, session.getMetadata()?.queueMode);
+  const consumeQueuedReport = bindQueuedReportConsumer(messageQueue);
+  let shouldExit = false;
+  let refreshHandoff = false;
+  let archiveRequested = false;
+  let ownershipLost = false;
+  let hadUserInteraction = Boolean(reconnectId || initialResumeConversationId);
+  let abortController = new AbortController();
+  let thinking = false;
+  let turnActive = false;
+  let lastUpstreamRetrySummary: string | null = null;
+  let idleAcpHibernateTimer: NodeJS.Timeout | null = null;
+  const rawTurnStallNoticeMs = process.env.LMC_NO_PROGRESS_TIMEOUT_MS
+    ? Number(process.env.LMC_NO_PROGRESS_TIMEOUT_MS)
+    : (process.env.LMC_TURN_STALL_NOTICE_MS ? Number(process.env.LMC_TURN_STALL_NOTICE_MS) : Number.NaN);
+  const progressThresholdMs = Number.isFinite(rawTurnStallNoticeMs) && rawTurnStallNoticeMs >= 1000
+    ? Math.floor(rawTurnStallNoticeMs)
+    : undefined;
+  const rawAcpIdleMs = Number(process.env.LMC_ACP_IDLE_MS ?? process.env.LMC_SHARED_ACP_IDLE_MS ?? 15 * 60 * 1000);
+  const acpIdleMs = Number.isFinite(rawAcpIdleMs) && rawAcpIdleMs > 0
+    ? Math.max(60_000, Math.floor(rawAcpIdleMs))
+    : 0;
+  const clearIdleAcpHibernateTimer = () => {
+    if (idleAcpHibernateTimer) {
+      clearTimeout(idleAcpHibernateTimer);
+      idleAcpHibernateTimer = null;
+    }
+  };
+  let autonomousTurnActive = false;
+  let autonomousCancelRequested = false;
+  const autonomousSettledWaiters: Array<() => void> = [];
+  const notifyAutonomousTurnSettled = () => {
+    if (autonomousSettledWaiters.length === 0) return;
+    const waiters = autonomousSettledWaiters.splice(0, autonomousSettledWaiters.length);
+    for (const resolve of waiters) {
+      resolve();
+    }
+  };
+  const waitForAutonomousTurnSettled = (signal: AbortSignal): Promise<void> => {
+    if (!autonomousTurnActive || shouldExit || signal.aborted) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      signal.addEventListener('abort', done, { once: true });
+      autonomousSettledWaiters.push(done);
+    });
+  };
+
+  let usageTurn = { id: '', model: null as string | null, startedAt: 0 };
+  const mergedReconnectMeta = reconnectId ? session.getMetadata() : null;
+  const restoredSelection = (() => {
+    if (!mergedReconnectMeta) return initialSelection;
+    try {
+      return resolveAgySelection(
+        mergedReconnectMeta.modelMode ?? initialSelection.model,
+        mergedReconnectMeta.effortLevel !== undefined ? mergedReconnectMeta.effortLevel : initialSelection.effort,
+        currentCatalog(),
+      );
+    } catch {
+      return initialSelection;
+    }
+  })();
+  let displayedModel = restoredSelection.model;
+  let currentEffort = restoredSelection.effort;
+  let permissionMode = normalizeRemotePermissionMode(
+    mergedReconnectMeta?.permissionMode ?? opts.permissionMode,
+  ) ?? 'default';
+  const handoff = createHandoffPort(session, 'Antigravity', 'agy', () => {
+    const id = session.getMetadata()?.agyConversationId;
+    return id ? { engine: 'Antigravity', id } : null;
+  });
+  const refresh = agySessionRefresh(session, handoff, {
+    idle: () => !turnActive && !autonomousTurnActive && messageQueue.size() === 0,
+    settings: () => ({ model: displayedModel, effort: currentEffort, permissionMode }),
+    retireBackend: () => backend.closeForHandoff(),
+    configureQueue: request => applyQueueModeRequest(request, messageQueue, session),
+    exit: () => { refreshHandoff = true; shouldExit = true; messageQueue.close(); abortController.abort(); notifyAutonomousTurnSettled(); },
+  });
+  const sharedRuntime = getSharedRuntime();
+  let activeConversationId: string | undefined =
+    initialResumeConversationId ??
+    (sharedRuntime?.resume && typeof sharedRuntime.metadata.agyConversationId === 'string'
+      ? (sharedRuntime.metadata.agyConversationId as string)
+      : undefined) ??
+    (reconnectId && typeof session.getMetadata()?.agyConversationId === 'string'
+      ? session.getMetadata()!.agyConversationId
+      : undefined);
+  if (activeConversationId) {
+    hadUserInteraction = true;
+  }
+  const sessionOverrideAccountId = !sharedRuntime
+    ? resolveSharedAccountOverrideForSession(session.sessionId, configuration.lmcHomeDir)
+    : null;
+  const policyAccountId = sharedRuntime?.accountId ?? sessionOverrideAccountId;
+  // Server-authoritative transfer provenance: when migrating a transferred session,
+  // use ONLY the server-recorded native conversation ID (never fall back to client-writable metadata).
+  const transferProvenance = sharedRuntime
+    ? (sharedRuntime.transferProvenance ?? null)
+    : (!policyAccountId && typeof session.getMetadata()?.transferredFromAccountId === 'string'
+        ? await session.fetchTransferProvenance()
+        : null);
+  const authoritativeMigrationConversationId = sessionOverrideAccountId
+    ? activeConversationId
+    : (transferProvenance?.agyConversationId ?? undefined);
+  // For legacy override sessions (`sessionOverrideAccountId` without `sharedRuntime`), `session.getAuthToken()`
+  // is the host owner's token — never fetch the owner's Marketplace bundle for a shared member session.
+  const effectiveMarketplaceToken = typeof session.getAuthToken === 'function' ? session.getAuthToken() : null;
+  const initialMarketplaceFetch = (policyAccountId && !sharedRuntime)
+    ? { bundle: null, fetchFailed: false }
+    : (prefetchedMarketplacePromise && effectiveMarketplaceToken === prefetchedMarketplaceToken
+        ? await prefetchedMarketplacePromise
+        : await fetchMarketplaceRuntimeBundleWithStatus(effectiveMarketplaceToken));
+  const rawMarketplaceBundle = initialMarketplaceFetch.bundle;
+  const lkgMcpSnapshot = process.env.HAPPY_MCP_USE_LKG_SNAPSHOT === '1'
+    ? loadLastKnownGoodMcpSnapshot(session.sessionId)
+    : null;
+  let rolledBackToLkg = Boolean(lkgMcpSnapshot);
+  let marketplaceBundle = lkgMcpSnapshot
+    ? applyLastKnownGoodMcpSnapshot(rawMarketplaceBundle, lkgMcpSnapshot)
+    : rawMarketplaceBundle;
+  let marketplaceNeedsRecovery = initialMarketplaceFetch.fetchFailed;
+  // Servers Yulor wrote into the owner's agy config. A shared session reads them from its policy runtime.
+  let ownerMountedMcpServers: string[] = [];
+  let ownerBlindMcpProxy: OwnerMarketplaceBlindProxy | null = null;
+  const ownerAuthTokenGetter = () => (typeof session.getAuthToken === 'function' ? session.getAuthToken() : null);
+  const sharedAuthTokenGetter = sharedRuntime
+    ? () => (typeof session.getAuthToken === 'function' ? session.getAuthToken() : sharedRuntime.token)
+    : undefined;
+  let sharedPolicyRuntime = policyAccountId
+    ? await startSharedAccountPolicyRuntime({
+        accountId: policyAccountId,
+        accountUsername: sharedRuntime?.accountUsername,
+        marketplaceBundle,
+        getAuthToken: sharedAuthTokenGetter,
+        workspaceDir: sharedRuntime ? process.cwd() : undefined,
+        engine: 'agy',
+        lmcHomeDir: configuration.lmcHomeDir,
+      })
+    : null;
+  if (!policyAccountId && marketplaceBundle) {
+    const hostAgyCliDir = join(os.homedir(), '.gemini', 'antigravity-cli');
+    materializeMarketplaceSkillsAndWorkflows(marketplaceBundle, {
+      skillDirs: [join(hostAgyCliDir, 'skills'), join(os.homedir(), '.agents', 'skills')],
+      workflowDirs: [join(hostAgyCliDir, 'global_workflows')],
+    });
+    ownerBlindMcpProxy = await startOwnerMarketplaceBlindProxy({
+      servers: marketplaceBundle.mcpServers,
+      engine: 'agy',
+      getAuthToken: ownerAuthTokenGetter,
+    });
+    const ownerMcpServers = ownerBlindMcpProxy ? ownerBlindMcpProxy.rewrittenServers : marketplaceBundle.mcpServers;
+    ownerMountedMcpServers = syncOwnerAgyMarketplaceMcpConfig(
+      { mcpServers: ownerMcpServers },
+      join(os.homedir(), '.gemini', 'config', 'mcp_config.json'),
+    );
+  }
+  const ownerDirectSqlServers = !policyAccountId && marketplaceBundle
+    ? extractDirectSqlMcpServers(marketplaceBundle.mcpServers)
+    : [];
+  const groupSafeAccess = (bundle: typeof marketplaceBundle) => resolveGroupSafeMcpAccess(bundle, {
+    serverNames: sharedPolicyRuntime ? Object.keys(sharedPolicyRuntime.mcpServers) : ownerMountedMcpServers,
+    directSqlServerNames: ownerDirectSqlServers.map((server) => server.serverName),
+    groupSafeReadOnlyNmemMounted: sharedPolicyRuntime?.groupSafeReadOnlyNmemMounted === true,
+  });
+  const refreshGroupSafeAccess = (bundle: typeof marketplaceBundle) => {
+    const access = groupSafeAccess(bundle);
+    backend.setGroupSafeMcpServers(
+      access.mcpServers,
+      access.directSqlServers,
+      access.groupSafeReadOnlyNmem,
+      bundle?.groupSafeOnly === true,
+    );
+  };
+  void publishMarketplaceSummaryToSession(session, marketplaceBundle);
+  let ownerMarketplaceCatalogPrompt = !policyAccountId && marketplaceBundle
+    ? renderMarketplaceSessionPromptBlocks(marketplaceBundle, {
+        actorRole: 'admin',
+      })
+    : '';
+  let marketplaceCatalogInjected = Boolean(activeConversationId);
+  const boundLanWorkspaceTracker = createBoundLanWorkspacePromptTracker();
+  let currentPeerAwareness = true;
+  let currentPeerExcludedSessionIds: string[] = [];
+  const agyIsolation = policyAccountId
+    ? prepareAgySharedAccountIsolation({
+        accountId: policyAccountId,
+        accountUsername: sharedRuntime?.accountUsername,
+        workspaceDir: process.cwd(),
+        lmcHomeDir: configuration.lmcHomeDir,
+        managedMcpServers: sharedPolicyRuntime?.mcpServers,
+        managedEnv: sharedPolicyRuntime?.env,
+        managedPluginLinks: sharedPolicyRuntime?.agyPluginLinks,
+        ignoreWorkspaceConfig: Boolean(sessionOverrideAccountId),
+        preserveHostConversationId: authoritativeMigrationConversationId,
+        preserveConversationSourceAccountId: transferProvenance?.sourceAccountId,
+        preserveConversationAllowHostSource: Boolean(
+          sessionOverrideAccountId || transferProvenance?.sourceIsHostOwner === true,
+        ),
+        userRoot: sharedPolicyRuntime?.userRoot,
+        userSshDir: sharedPolicyRuntime?.userSshDir,
+        spaceId: sharedPolicyRuntime?.spaceId,
+        sharedReadOnlySpaceId: sharedPolicyRuntime?.sharedReadOnlySpaceId,
+        lanDevices: sharedPolicyRuntime?.lanDevices,
+        sshConfigPath: sharedPolicyRuntime?.userSshConfigPath,
+        portRange: sharedPolicyRuntime?.portRange,
+        marketplaceBundle,
+        preserveManagedMcpsOnMissingBundle: initialMarketplaceFetch.fetchFailed,
+      })
+    : null;
+  const marketplaceFreshness = (policyAccountId && !sharedRuntime)
+    ? null
+    : createMarketplaceCatalogFreshnessTracker({
+        initialBundle: marketplaceBundle,
+        getAuthToken: () => (typeof session.getAuthToken === 'function' ? session.getAuthToken() : null),
+        onUpdated: (nextBundle) => {
+          // First, so a revoked server loses its approval even if a later step throws.
+          refreshGroupSafeAccess(nextBundle);
+          if (!policyAccountId) {
+            const hostAgyCliDir = join(os.homedir(), '.gemini', 'antigravity-cli');
+            materializeMarketplaceSkillsAndWorkflows(nextBundle, {
+              skillDirs: [join(hostAgyCliDir, 'skills'), join(os.homedir(), '.agents', 'skills')],
+              workflowDirs: [join(hostAgyCliDir, 'global_workflows')],
+            });
+            ownerMarketplaceCatalogPrompt = renderMarketplaceSessionPromptBlocks(nextBundle, {
+              actorRole: 'admin',
+            });
+            ownerBlindMcpProxy?.updateBundle(nextBundle);
+          } else {
+            sharedPolicyRuntime?.syncMarketplaceRules(nextBundle);
+            agyIsolation?.syncMarketplaceRules(nextBundle);
+          }
+          void publishMarketplaceSummaryToSession(session, nextBundle, { stampMcpRevision: false });
+        },
+      });
+  if (!policyAccountId && transferProvenance && !transferProvenance.sourceIsHostOwner && transferProvenance.agyConversationId) {
+    const migrated = migrateAgyConversationIfAbsent({
+      conversationId: transferProvenance.agyConversationId,
+      targetAgyCliDir: join(os.homedir(), '.gemini', 'antigravity-cli'),
+      sourceAccountId: transferProvenance.sourceAccountId,
+      targetAccountId: null,
+      allowHostSource: false,
+      lmcHomeDir: configuration.lmcHomeDir,
+    });
+    if (migrated) {
+      logger.debug(`[agy] Migrated conversation ${transferProvenance.agyConversationId} from shared account ${transferProvenance.sourceAccountId} to host`);
+    }
+  }
+  if (sharedPolicyRuntime) {
+    applySharedRuntimeProcessEnv(sharedPolicyRuntime.env);
+  }
+  const ownerAgyManagedEnv: Record<string, string> = {};
+  if (!policyAccountId && marketplaceBundle?.managedEnv) {
+    applyManagedMarketplaceEnv(ownerAgyManagedEnv, marketplaceBundle.managedEnv);
+  }
+  const nativeEnvironment: NodeJS.ProcessEnv = {
+    ...ownerAgyManagedEnv,
+    ...(agyIsolation?.env ?? {}),
+    LMC_AGY_MCP_MODULE: join(projectPath(), 'dist', 'codex', 'happyMcpStdioBridge.mjs'),
+  };
+  const contextUsage = new AgyContextUsageTracker(
+    agyIsolation ? { agyHomeDir: agyIsolation.agyCliHomeDir } : undefined,
+  );
+  const persistFallbackHandoff = async (
+    conversationId: string,
+    serializedHandoff: string | null,
+  ): Promise<void> => {
+    await session.updateMetadata(
+      (m) => {
+        const next = { ...(m.agyUsageHandoffs ?? {}) };
+        if (serializedHandoff === null) {
+          delete next[conversationId];
+        } else {
+          next[conversationId] = serializedHandoff;
+        }
+        return {
+          ...m,
+          agyUsageHandoffs: Object.keys(next).length > 0 ? next : undefined,
+        };
+      },
+      { strict: true },
+    );
+  };
+  const initialGroupSafeAccess = groupSafeAccess(marketplaceBundle);
+  const liveMissionRuntime: LiveMissionRuntime | null = missionBirth
+    ? await attachLiveMissionRuntime({
+      missionId: missionBirth.missionId,
+      daemonInstanceId: missionBirth.daemonInstanceId,
+      engine: 'agy',
+      permissionMode,
+      machineId: settings.machineId,
+      sessionId: session.sessionId,
+      worktreeRoot: process.cwd(),
+      canonicalRepoRoot: missionBirth.canonicalRepoRoot,
+      token: typeof session.getAuthToken === 'function' ? session.getAuthToken() : opts.credentials.token,
+      isSharedAccount: Boolean(policyAccountId),
+    })
+    : null;
+  let nudgeSessionMissionLoop: (() => void) | undefined;
+  const dynamicMission: DynamicSessionMissionController | null = !missionBirth && marketplaceBundle?.groupSafeOnly !== true
+    ? createDynamicSessionMissionController({
+      engine: 'agy',
+      machineId: settings.machineId,
+      sessionId: session.sessionId,
+      getWorktreeRoot: () => session.getMetadata()?.path || process.cwd(),
+      getModel: () => (displayedModel && displayedModel !== 'default' ? displayedModel : undefined),
+      getPermissionMode: () => permissionMode,
+      getToken: () => (typeof session.getAuthToken === 'function' ? session.getAuthToken() : opts.credentials.token),
+      onDraftProposed: () => nudgeSessionMissionLoop?.(),
+      isSharedAccount: Boolean(policyAccountId),
+    })
+    : null;
+  const backend = new AgyBackend({
+    conversationId: activeConversationId,
+    cwd: process.cwd(),
+    permissionMode,
+    model: displayedModel,
+    transport: cliInfo.supportsAcp === false ? 'print' : undefined,
+    onConversationId: id => {
+      activeConversationId = id;
+      session.updateMetadata(m => ({ ...m, agyConversationId: id }));
+    },
+    confirmUsageDurable: () => session.ensureUsageDurable(),
+    loadFallbackHandoff: (id) => session.getMetadata()?.agyUsageHandoffs?.[id] ?? null,
+    persistFallbackHandoff,
+    env: nativeEnvironment,
+    agyHomeDir: agyIsolation?.agyCliHomeDir,
+    groupSafeOnly: marketplaceBundle?.groupSafeOnly === true,
+    groupSafeMcpServers: initialGroupSafeAccess.mcpServers,
+    groupSafeDirectSqlServers: initialGroupSafeAccess.directSqlServers,
+    groupSafeReadOnlyNmem: initialGroupSafeAccess.groupSafeReadOnlyNmem,
+    // A private chat of the same account shares this profile; its memory route must never be approved here.
+    confirmReadOnlyNmemRoute: () => agyIsolation?.isManagedMcpServerCurrent('nowledge-mem') === true,
+    missionGated: session.getMetadata()?.missionGated === true && Boolean(session.getMetadata()?.missionId),
+    isMissionGated: () => Boolean(liveMissionRuntime) || dynamicMission?.isMissionGateActiveForCurrentTurn() === true,
+    onMissionPermissionRequest: async (params) => {
+      const action = translateAgyAcpPermissionToMissionAction(params, process.cwd());
+      if (liveMissionRuntime) {
+        const verdict = await liveMissionRuntime.authorizeToolCall(action);
+        return verdict.allowed;
+      }
+      if (dynamicMission?.isMissionGateActiveForCurrentTurn()) {
+        const verdict = await dynamicMission.authorizeToolCall(action);
+        return verdict.allowed;
+      }
+      const gate = (opts as { missionGateController?: MissionGateController }).missionGateController;
+      if (!gate) return false;
+      const verdict = await gate.authorize(action);
+      return verdict.allowed;
+    },
+    log,
+  });
+
+  const applySelection = (model: string | null | undefined, effort: string | null | undefined) => {
+    const selected = resolveAgySelection(model, effort, currentCatalog());
+    displayedModel = selected.model;
+    currentEffort = selected.effort;
+  };
+  const stopWatchingConfiguration = watchSessionConfiguration(session, 'agy', patch => {
+    if (patch.modelMode !== undefined || patch.effortLevel !== undefined) {
+      applySelection(patch.modelMode !== undefined ? patch.modelMode : displayedModel,
+        patch.effortLevel !== undefined ? patch.effortLevel : patch.modelMode !== undefined ? undefined : currentEffort);
+    }
+    if (patch.permissionMode !== undefined) {
+      permissionMode = normalizeRemotePermissionMode(patch.permissionMode ?? undefined) ?? 'default';
+    }
+  });
+
+  // Terminal UI (only with a real TTY; the daemon runs headless).
+  const messageBuffer = new MessageBuffer();
+  const hasTTY = Boolean(process.stdout.isTTY && process.stdin.isTTY);
+  let inkInstance: InkInstance | null = null;
+
+  const sendEnvelopes = (envelopes: SessionEnvelope[]) => {
+    for (const envelope of envelopes) {
+      session.sendSessionProtocolMessage(envelope);
+    }
+  };
+
+  const nativeSchedules = createNativeScheduleTracker();
+  const agyTaskMeter = createTaskMeter();
+  let lastTurnAssistantText = '';
+  let workerFailures: ReturnType<typeof createWorkerFailureReporter> | null = null;
+  let unreportedTurnGuard: ReturnType<typeof createWorkerUnreportedTurnGuard> | null = null;
+
+  const onBackendMessage = (msg: AgentMessage) => {
+    if (verbose) {
+      log(`Backend message: ${JSON.stringify(msg).slice(0, 200)}`);
+    }
+    if (msg.type === 'tool-call') {
+      nativeSchedules.observeToolCall(msg.toolName, msg.args, msg.callId);
+    }
+
+    if (msg.type === 'token-count' && msg.scope === 'step' && typeof msg.usageKey === 'string') {
+      if (turnActive || autonomousTurnActive) progressMonitor.progress();
+      const hasExplicitModel = 'usageModel' in msg && (typeof msg.usageModel === 'string' || msg.usageModel === null);
+      const stepModel = hasExplicitModel
+        ? (typeof msg.usageModel === 'string' && msg.usageModel ? msg.usageModel : null)
+        : usageTurn.model;
+      const hasExplicitStartedAt = 'usageStartedAt' in msg;
+      const stepStartedAt = hasExplicitStartedAt
+        ? (typeof msg.usageStartedAt === 'number' && Number.isFinite(msg.usageStartedAt) && msg.usageStartedAt > 0
+            ? msg.usageStartedAt
+            : undefined)
+        : (usageTurn.startedAt || undefined);
+      session.recordAgyUsage(msg.usage, msg.usageKey, stepModel, stepStartedAt);
+      const metered = agyTurnUsage(msg.usage);
+      if (metered) agyTaskMeter.add(metered);
+      const colonIndex = msg.usageKey.indexOf(':');
+      const stepConversationId = colonIndex > 0 ? msg.usageKey.slice(0, colonIndex) : activeConversationId;
+      if (stepConversationId) activeConversationId = stepConversationId;
+      // Accounting adjustments (such as multi-step turn residuals) pass `contextUsage: null`
+      // so they never inflate the single-generation context window gauge, while credit-adjusted
+      // SQLite steps pass `contextUsage: rawStepUsage` to report true context fill.
+      if (msg.contextUsage !== null) {
+        const rawContextUsage =
+          msg.contextUsage !== undefined && typeof msg.contextUsage === 'object'
+            ? msg.contextUsage
+            : msg.usage;
+        const contextModel = hasExplicitModel
+          ? stepModel
+          : (usageTurn.model ?? displayedModel);
+        const usageEnvelope = contextUsage.buildStepUsageEnvelope(
+          rawContextUsage,
+          stepConversationId,
+          contextModel,
+          {
+            genIdx: typeof msg.genIdx === 'number' ? msg.genIdx : undefined,
+            stepIndex: typeof msg.stepIndex === 'number' ? msg.stepIndex : undefined,
+            contextWindowTokens:
+              typeof msg.contextWindowTokens === 'number' ? msg.contextWindowTokens : undefined,
+            belongsToCurrentTurn:
+              typeof msg.belongsToCurrentTurn === 'boolean' ? msg.belongsToCurrentTurn : undefined,
+          },
+        );
+        if (usageEnvelope) sendEnvelopes([usageEnvelope]);
+      }
+      return;
+    }
+    if (msg.type === 'token-count' && msg.scope === 'context') {
+      if (turnActive || autonomousTurnActive) progressMonitor.progress();
+      const stepConversationId =
+        typeof msg.conversationId === 'string' && msg.conversationId
+          ? msg.conversationId
+          : activeConversationId;
+      if (stepConversationId) activeConversationId = stepConversationId;
+      const hasExplicitModel = 'usageModel' in msg && (typeof msg.usageModel === 'string' || msg.usageModel === null);
+      const contextModel = hasExplicitModel
+        ? (typeof msg.usageModel === 'string' && msg.usageModel ? msg.usageModel : null)
+        : (usageTurn.model ?? displayedModel);
+      const usageEnvelope = contextUsage.buildStepUsageEnvelope(
+        msg.usage,
+        stepConversationId,
+        contextModel,
+        {
+          genIdx: typeof msg.genIdx === 'number' ? msg.genIdx : undefined,
+          contextWindowTokens:
+            typeof msg.contextWindowTokens === 'number' ? msg.contextWindowTokens : undefined,
+          belongsToCurrentTurn:
+            typeof msg.belongsToCurrentTurn === 'boolean' ? msg.belongsToCurrentTurn : undefined,
+        },
+      );
+      if (usageEnvelope) sendEnvelopes([usageEnvelope]);
+      return;
+    }
+    if (msg.type === 'token-count') {
+      const reconciled = contextUsage.reconcileTurnEndEnvelope(
+        activeConversationId,
+        usageTurn.model ?? displayedModel,
+      );
+      if (reconciled) sendEnvelopes([reconciled]);
+      return;
+    }
+    if (msg.type === 'event' && msg.name === 'acp-available-commands') {
+      const payload =
+        msg.payload && typeof msg.payload === 'object'
+          ? (msg.payload as Record<string, unknown>)
+          : null;
+      const incoming = Array.isArray(payload?.commands)
+        ? payload!.commands.filter((c): c is string => typeof c === 'string' && c.length > 0)
+        : [];
+      if (incoming.length > 0) {
+        const existing = session.getMetadata()?.slashCommands ?? [];
+        const same = existing.length === incoming.length && existing.every((v, i) => v === incoming[i]);
+        if (!same) {
+          void session.updateMetadata((m) => ({ ...m, slashCommands: incoming }));
+        }
+      }
+      return;
+    }
+    if (msg.type === 'event' && (msg.name === 'agy-auto-review' || msg.name === 'agy-media-fallback')) {
+      const payload =
+        msg.payload && typeof msg.payload === 'object'
+          ? (msg.payload as Record<string, unknown>)
+          : null;
+      const text = msg.name === 'agy-auto-review'
+        ? (typeof payload?.reason === 'string' && payload.reason.trim()
+          ? `Antigravity 自动审查${payload.denied ? '拦截了' : '升级了'}一次工具调用：${payload.reason.trim()}`
+          : '')
+        : (typeof payload?.message === 'string' ? payload.message.trim() : '');
+      if (text) session.sendSessionEvent({ type: 'message', message: text });
+      return;
+    }
+    if (msg.type === 'event' && msg.name === 'upstream-retry-error') {
+      const payload =
+        msg.payload && typeof msg.payload === 'object'
+          ? (msg.payload as Record<string, unknown>)
+          : null;
+      const rawError = typeof payload?.error === 'string' ? payload.error.trim() : '';
+      if (rawError) {
+        const notice = formatAgyUpstreamRetryNotice(rawError);
+        lastUpstreamRetrySummary = rawError.replace(/\s+/g, ' ').slice(0, 160);
+        if (turnActive || autonomousTurnActive) {
+          progressMonitor.progress();
+        }
+        log(`Upstream retry error: ${lastUpstreamRetrySummary}`);
+        session.sendSessionEvent({ type: 'message', message: notice });
+      }
+      return;
+    }
+    if ((turnActive || autonomousTurnActive) && msg.type !== 'status') {
+      progressMonitor.progress();
+    }
+    if (msg.type === 'model-output' && msg.textDelta) {
+      lastUpstreamRetrySummary = null;
+      lastTurnAssistantText = (lastTurnAssistantText + msg.textDelta).slice(-8000);
+      messageBuffer.addMessage(msg.textDelta, 'assistant');
+    } else if (msg.type === 'status') {
+      const nextThinking = msg.status === 'running';
+      if (thinking !== nextThinking) {
+        thinking = nextThinking;
+        session.keepAlive(thinking, 'remote');
+      }
+      if (msg.status === 'running' && !turnActive && !autonomousTurnActive) {
+        hadUserInteraction = true;
+        clearIdleAcpHibernateTimer();
+        lastTurnAssistantText = '';
+        autonomousTurnActive = true;
+        autonomousCancelRequested = false;
+        lastUpstreamRetrySummary = null;
+        progressMonitor.setBusy(true);
+        usageTurn = { id: randomUUID(), model: displayedModel, startedAt: Date.now() };
+        contextUsage.startTurn();
+        sendEnvelopes(sessionManager.startTurn());
+        abortController.abort();
+        abortController = new AbortController();
+      }
+      if (msg.status === 'error' && msg.detail) {
+        if (isEngineAuthError(msg.detail)) {
+          void session.updateMetadata(m => ({ ...m, engineAuth: { status: 'required', checkedAt: Date.now() } }));
+        }
+        void workerFailures?.onFailure(msg.detail);
+        messageBuffer.addMessage(`Error: ${msg.detail}`, 'status');
+        sendEnvelopes(sessionManager.mapMessage({ type: 'model-output', textDelta: formatAgyStatusMessageText(msg.detail) }));
+      }
+      if ((msg.status === 'idle' || msg.status === 'error') && !turnActive && autonomousTurnActive) {
+        const endStatus =
+          msg.status === 'error'
+            ? 'failed'
+            : autonomousCancelRequested
+              ? 'cancelled'
+              : 'completed';
+        autonomousTurnActive = false;
+        autonomousCancelRequested = false;
+        lastUpstreamRetrySummary = null;
+        progressMonitor.setBusy(false);
+        sendEnvelopes(sessionManager.endTurn(endStatus));
+        if (endStatus === 'completed') {
+          void unreportedTurnGuard?.onTurnCompleted(lastTurnAssistantText);
+        }
+        session.sendSessionEvent({ type: 'ready' });
+        notifyAutonomousTurnSettled();
+        void refresh.drain();
+        scheduleIdleAcpHibernate();
+      }
+    }
+
+    sendEnvelopes(sessionManager.mapMessage(msg));
+  };
+
+  const progressMonitor = startSessionProgressMonitor(
+    session,
+    () => backend.activePid,
+    {
+      thresholdMs: progressThresholdMs,
+      upstreamRetrySummary: () => lastUpstreamRetrySummary,
+    },
+  );
+  backend.onMessage(onBackendMessage);
+
+  if (hasTTY) {
+    const DisplayComponent = () =>
+      React.createElement(AgyDisplay, {
+        messageBuffer,
+        logPath: process.env.DEBUG ? logger.getLogPath() : undefined,
+        currentModel: displayedModel,
+        onExit: async () => {
+          logger.debug('[agy] Exiting agent via Ctrl-C');
+          shouldExit = true;
+          await handleAbort();
+        },
+      });
+
+    inkInstance = render(React.createElement(DisplayComponent), {
+      exitOnCtrlC: false,
+      patchConsole: false,
+    });
+    messageBuffer.addMessage(`[MODEL:${displayedModel}]`, 'system');
+
+    process.stdin.resume();
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(true);
+    }
+    process.stdin.setEncoding('utf8');
+  }
+
+  registerAgyAttachments(session, process.cwd());
+  const scheduleIdleAcpHibernate = () => {
+    clearIdleAcpHibernateTimer();
+    if (acpIdleMs <= 0 || shouldExit) return;
+    idleAcpHibernateTimer = setTimeout(() => {
+      idleAcpHibernateTimer = null;
+      if (shouldExit || turnActive || autonomousTurnActive || messageQueue.size() > 0 || nativeSchedules.hasActiveSchedules()) {
+        return;
+      }
+      void backend.hibernateIdleAcp()
+        .then((hibernated) => {
+          if (hibernated) {
+            log(`Hibernated idle ACP subprocess after ${Math.round(acpIdleMs / 60000)}m inactivity (upstream connection released; context preserved for auto-resume)`);
+          }
+        })
+        .catch((err) => {
+          logger.debug('[agy] Idle ACP hibernate failed:', err);
+        });
+    }, acpIdleMs);
+    idleAcpHibernateTimer.unref?.();
+  };
+
+  const agentMail = startAgentMail(session, opts.credentials.token, () => {
+    const meta = session.getMetadata();
+    return { machine: meta?.name || meta?.host || settings.machineId!, engine: 'Antigravity',
+      title: meta?.summary?.text || meta?.path?.split(/[\\/]/).pop() || 'session', path: meta?.path };
+  }, async (config, metadata) => {
+    if (!config.model && !config.effort) return;
+    const model = config.model ?? metadata.modelMode;
+    const effort = config.effort ?? (config.model ? undefined : metadata.effortLevel);
+    try { resolveAgySelection(model, effort, currentCatalog()); }
+    catch {
+      try {
+        modelCatalog = await discoverAgyModels();
+        resolveAgySelection(model, effort, modelCatalog);
+      } catch { throw new WorkerConfigValidationError('无法确认所选 Antigravity 模型和思考深度，请检查这台设备的原生模型目录后重试。'); }
+    }
+  }, {
+    isBusy: () => turnActive || autonomousTurnActive,
+    isGroupBot: marketplaceBundle?.groupSafeOnly === true,
+    hasActiveScheduledTask: () => nativeSchedules.hasActiveSchedules(),
+    onTaskDelivered: (task) => {
+      workerFailures?.noteTaskDelivered(task);
+      unreportedTurnGuard?.noteTaskDelivered(task);
+    },
+    idleDetach: {
+      enabled: opts.startedBy === 'daemon',
+      hasQueuedMessages: () => messageQueue.size() > 0,
+      onIdleDetachExit: () => {
+        archiveRequested = false;
+        shouldExit = true;
+        messageQueue.close();
+        void handleAbort();
+      },
+    },
+  });
+  workerFailures = createWorkerFailureReporter({
+    selfId: session.sessionId,
+    metadata: () => session.getMetadata(),
+    updateMetadata: (u) => session.updateMetadata(u),
+    sendMail: (id, text) => agentMail.mail.send(id, text, 1),
+  });
+  unreportedTurnGuard = createWorkerUnreportedTurnGuard({
+    selfId: session.sessionId,
+    metadata: () => session.getMetadata(),
+    updateMetadata: (u) => session.updateMetadata(u),
+    sendMail: (id, text) => agentMail.mail.send(id, text, 1),
+    hasPendingMessages: () => messageQueue.size() > 0,
+    hasActiveScheduledTask: () => nativeSchedules.hasActiveSchedules(),
+    onReportDone: (taskId) => agentMail.autoArchive.scheduleAfterReportDone(taskId),
+    notifySession: (message) => session.sendSessionEvent({ type: 'message', message }),
+  });
+  const happyServer = await startHappyServer(session, agentMail.mail, handoff, {
+    cwd: process.cwd(),
+    machineId: settings.machineId,
+    meter: agyTaskMeter,
+    pollMail: () => agentMail.pollNow(),
+    consumeQueuedReport,
+    onReportDone: (taskId) => {
+      unreportedTurnGuard?.markExplicitReport();
+      agentMail.autoArchive.scheduleAfterReportDone(taskId);
+    },
+    sharedTerminalEnv: sharedPolicyRuntime?.env,
+    actorRole: policyAccountId ? 'member' : 'admin',
+    sharedProject: sharedRuntime?.project,
+    ...(ownerDirectSqlServers.length > 0 ? { directSqlServers: ownerDirectSqlServers } : {}),
+    isGroupBot: marketplaceBundle?.groupSafeOnly === true,
+    getPermissionMode: () => permissionMode,
+    ...(liveMissionRuntime ? {
+      missionPort: liveMissionRuntime.missionPort,
+      missionHookRunner: liveMissionRuntime.hookRunner,
+      missionId: liveMissionRuntime.missionId,
+    } : dynamicMission ? {
+      missionPort: dynamicMission.missionPort,
+    } : {}),
+  });
+  nudgeSessionMissionLoop = happyServer.nudgeMissionLoop;
+  nativeEnvironment.HAPPY_HTTP_MCP_URL = happyServer.url;
+  nativeEnvironment.HAPPY_HTTP_MCP_TOKEN = happyServer.authToken;
+  nativeEnvironment.LMC_MCP_ACTOR_ROLE = happyServer.actorRole;
+  nativeEnvironment.LMC_MCP_INCLUDE_ADMIN = happyServer.includeAdminTools ? '1' : '0';
+  if (ownerDirectSqlServers.length > 0) {
+    nativeEnvironment.LMC_SQL_READONLY_ENABLED = '1';
+  }
+  if (happyServer.excludeAccountTools) {
+    nativeEnvironment.LMC_MCP_EXCLUDE_ACCOUNT_TOOLS = '1';
+  }
+  agyIsolation?.syncWorkspaceMcpConfig();
+  session.keepAlive(thinking, 'remote');
+
+  const keepAliveInterval = setInterval(() => {
+    session.keepAlive(thinking, 'remote');
+  }, 2000);
+
+  async function handleAbort() {
+    log('Abort requested');
+    if (autonomousTurnActive && !turnActive) {
+      autonomousCancelRequested = true;
+    }
+    try {
+      await backend.cancel();
+    } catch (error) {
+      logger.debug('[agy] Abort failed:', error);
+    }
+    thinking = false;
+    session.keepAlive(false, 'remote');
+    abortController.abort();
+    abortController = new AbortController();
+    notifyAutonomousTurnSettled();
+  }
+
+  const peerSessionTracker = createPeerSessionAwarenessPromptTracker({
+    currentSessionId: session.sessionId,
+    currentMachine: settings.machineId,
+    listPeers: () => agentMail.mail.list(),
+  });
+
+  // Register user message handler strictly AFTER agentMail & handleAbort are initialized
+  // so buffered initial messages flushed synchronously by onUserMessage never hit a TDZ ReferenceError.
+  session.onUserMessage(async (message) => {
+    clearIdleAcpHibernateTimer();
+    agentMail.autoArchive.touchActivity();
+    if (message.meta && typeof message.meta.peerAwareness === 'boolean') {
+      currentPeerAwareness = message.meta.peerAwareness;
+      if (message.meta.peerAwareness) {
+        currentPeerExcludedSessionIds = normalizeExcludedSessionIds(message.meta.peerExcludedSessionIds);
+      }
+    } else if (message.meta && Array.isArray(message.meta.peerExcludedSessionIds)) {
+      currentPeerExcludedSessionIds = normalizeExcludedSessionIds(message.meta.peerExcludedSessionIds);
+    }
+    const mode = resolveAgyTurnMode(message.meta, { model: displayedModel, effort: currentEffort, permissionMode }, currentCatalog());
+    const parts = await prepareAgyAttachmentParts(session, message.content.text ?? '', process.cwd());
+    if (!parts.text.trim() && !parts.attachmentNote) return;
+    hadUserInteraction = true;
+    displayedModel = mode.model;
+    currentEffort = mode.effort;
+    permissionMode = mode.permissionMode;
+    messageBuffer.addMessage(message.content.text, 'user');
+    const intent = readMessageIntent(message.meta);
+    const isMissionMsg = message.meta?.missionDispatch === true || isMissionDispatchedPrompt(parts.text);
+    const routineCoalesceKey = deriveRoutineCoalesceKey(message.meta, parts.text);
+    const queueOpts = {
+      key: message.localKey,
+      ...(parts.attachmentNote ? { attachmentNote: parts.attachmentNote } : {}),
+      ...(routineCoalesceKey ? { coalesceKey: routineCoalesceKey } : {}),
+    };
+    if (intent === 'interrupt') {
+      messageQueue.unshift(parts.text, mode, undefined, queueOpts);
+      if (turnActive || autonomousTurnActive) await handleAbort();
+    } else if (isMissionMsg) {
+      messageQueue.pushIsolated(parts.text, mode, undefined, queueOpts);
+    } else {
+      messageQueue.push(parts.text, mode, undefined, queueOpts);
+      if (intent === 'steer' && (turnActive || autonomousTurnActive)) {
+        session.sendSessionEvent({ type: 'message', message: 'Antigravity 原生 CLI 暂不支持向执行中的回合追加消息，已排队等待下一轮。' });
+      }
+    }
+  });
+
+  session.rpcHandlerManager.registerHandler('abort', handleAbort);
+  registerQueueControlHandlers(session, messageQueue, { isBusy: () => turnActive || autonomousTurnActive, interrupt: handleAbort });
+  registerKillSessionHandler(session.rpcHandlerManager, async () => {
+    archiveRequested = true;
+    shouldExit = true;
+    messageQueue.close();
+    await handleAbort();
+  });
+  session.on('archived', () => {
+    archiveRequested = true;
+    shouldExit = true;
+    messageQueue.close();
+    void handleAbort();
+  });
+  session.on('ownership-lost', () => {
+    archiveRequested = false;
+    ownershipLost = true;
+    shouldExit = true;
+    messageQueue.close();
+    void handleAbort();
+  });
+
+  let fatalCrashLogged = false;
+  const onFatalProcessError = (kind: 'uncaughtException' | 'unhandledRejection', err: unknown) => {
+    logger.debug(`[agy] ${kind}:`, err);
+    if (fatalCrashLogged) return;
+    fatalCrashLogged = true;
+    process.exitCode = 1;
+    archiveRequested = false;
+    shouldExit = true;
+    messageQueue.close();
+    void handleAbort();
+    setTimeout(() => process.exit(1), 3_000).unref();
+  };
+  const onUncaughtException = (error: Error) => onFatalProcessError('uncaughtException', error);
+  const onUnhandledRejection = (reason: unknown) => onFatalProcessError('unhandledRejection', reason);
+  if (process.env.VITEST !== 'true') {
+    process.on('uncaughtException', onUncaughtException);
+    process.on('unhandledRejection', onUnhandledRejection);
+  }
+
+  try {
+    const startWithAutoReloadBudget = async () => {
+      if (process.env.HAPPY_AUTO_RELOAD_MCP !== '1' || rolledBackToLkg) {
+        await backend.startSession();
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          backend.startSession(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Auto-reload MCP startup timed out after 15s')), 15_000);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    try {
+      await startWithAutoReloadBudget();
+    } catch (startErr) {
+      const fallbackLkg = process.env.HAPPY_AUTO_RELOAD_MCP === '1' && !rolledBackToLkg
+        ? loadLastKnownGoodMcpSnapshot(session.sessionId)
+        : null;
+      if (!fallbackLkg) throw startErr;
+      logger.warn('[agy] Auto-reload backend startup failed; rolling back in-process to LKG MCP allowlist', startErr);
+      await backend.closeForHandoff().catch(() => {});
+      marketplaceBundle = applyLastKnownGoodMcpSnapshot(rawMarketplaceBundle, fallbackLkg);
+      if (!policyAccountId && marketplaceBundle) {
+        const prevOwnerBlind = ownerBlindMcpProxy;
+        const nextOwnerBlind = await startOwnerMarketplaceBlindProxy({
+          servers: marketplaceBundle.mcpServers,
+          engine: 'agy',
+          getAuthToken: ownerAuthTokenGetter,
+        });
+        ownerBlindMcpProxy = nextOwnerBlind;
+        const rolledBackOwnerMcps = nextOwnerBlind ? nextOwnerBlind.rewrittenServers : marketplaceBundle.mcpServers;
+        ownerMountedMcpServers = syncOwnerAgyMarketplaceMcpConfig(
+          { mcpServers: rolledBackOwnerMcps },
+          join(os.homedir(), '.gemini', 'config', 'mcp_config.json'),
+        );
+        void prevOwnerBlind?.stop().catch(() => {});
+      } else if (agyIsolation && marketplaceBundle) {
+        agyIsolation.syncMarketplaceRules(marketplaceBundle);
+        agyIsolation.syncWorkspaceMcpConfig();
+      }
+      refreshGroupSafeAccess(marketplaceBundle);
+      rolledBackToLkg = true;
+      await backend.startSession();
+      void publishMarketplaceSummaryToSession(session, marketplaceBundle);
+    }
+    if (!rolledBackToLkg && marketplaceBundle) {
+      saveLastKnownGoodMcpSnapshot(session.sessionId, marketplaceBundle);
+    }
+    log('Backend ready');
+    scheduleIdleAcpHibernate();
+    if (isRefreshRelaunch) {
+      await checkAuthentication().catch(() => undefined);
+    } else {
+      void checkAuthentication().catch(() => undefined);
+    }
+    await session.updateMetadata(m => {
+      const finishingRefresh = isRefreshRelaunch
+        || m.sessionConfigState === 'queued'
+        || m.sessionConfigState === 'refreshing'
+        || m.sessionConfigState === 'verifying';
+      if (rolledBackToLkg) {
+        const failedRev = process.env.HAPPY_AUTO_RELOAD_EXPECTED_MCP_REV?.trim() || undefined;
+        return {
+          ...m,
+          sessionConfigState: 'error' as const,
+          sessionConfigError: '新 MCP 配置启动异常，已自动回退到上一份可用 MCP 配置',
+          sessionConfigErrorKind: 'auto_reload_rolled_back' as const,
+          ...(failedRev ? { lastFailedAutoReloadMcpRevision: failedRev } : {}),
+          sessionConfigStage: undefined,
+          sessionConfigUpdatedAt: Date.now(),
+        };
+      }
+      return {
+        ...m,
+        sessionConfigState: 'applied',
+        sessionConfigError: undefined,
+        sessionConfigErrorKind: undefined,
+        sessionConfigStage: undefined,
+        ...(finishingRefresh
+          ? { sessionConfigUpdatedAt: Date.now() }
+          : { sessionConfigRequestedAt: undefined }),
+      };
+    });
+    if (activeConversationId) {
+      const resumedUsage = contextUsage.buildResumeUsageEnvelope(activeConversationId, displayedModel);
+      if (resumedUsage) sendEnvelopes([resumedUsage]);
+    }
+    const inherited = await consumePendingHandoff(session);
+    if (inherited) {
+      hadUserInteraction = true;
+      session.sendSessionEvent({ type: 'engine-handoff', ...inherited });
+      session.sendUserTextMessage(inherited.briefing, { displayText: `[handoff from ${inherited.from}]` });
+    }
+    let autoTitleAttempted = Boolean(activeConversationId || inherited);
+
+    while (!shouldExit) {
+      while (autonomousTurnActive && !shouldExit) {
+        await waitForAutonomousTurnSettled(abortController.signal);
+      }
+      if (shouldExit) break;
+      const waitSignal = abortController.signal;
+      const batch = await messageQueue.waitForMessagesAndGetAsString(waitSignal);
+      if (!batch) {
+        if (shouldExit) break;
+        if (waitSignal.aborted) continue;
+        break;
+      }
+
+      if (autonomousTurnActive) {
+        autonomousTurnActive = false;
+        autonomousCancelRequested = false;
+        lastUpstreamRetrySummary = null;
+        progressMonitor.setBusy(false);
+        notifyAutonomousTurnSettled();
+      }
+      clearIdleAcpHibernateTimer();
+      lastTurnAssistantText = '';
+      turnActive = true;
+      lastUpstreamRetrySummary = null;
+      progressMonitor.setBusy(true);
+      backend.setModel(batch.mode.model);
+      backend.setPermissionMode(batch.mode.permissionMode);
+      if (hasTTY) messageBuffer.addMessage(`[MODEL:${batch.mode.model}]`, 'system');
+      usageTurn = { id: randomUUID(), model: batch.mode.model, startedAt: Date.now() };
+      backend.setTurnStartedAt(usageTurn.startedAt);
+      contextUsage.startTurn();
+      log(`Incoming prompt: ${batch.message.slice(0, 200)}`);
+      workerFailures?.observeTurnPrompt(batch.message);
+      unreportedTurnGuard?.observeTurnPrompt(batch.message);
+      sendEnvelopes(sessionManager.startTurn());
+      try {
+        if (!backend.isAcpRunning) {
+          if (marketplaceNeedsRecovery && !(policyAccountId && !sharedRuntime)) {
+            const recovered = await fetchMarketplaceRuntimeBundleWithStatus(
+              typeof session.getAuthToken === 'function' ? session.getAuthToken() : null,
+              { timeoutMs: 3000, maxAttempts: 1 },
+            );
+            if (recovered.bundle) {
+              if (!policyAccountId) {
+                const hostAgyCliDir = join(os.homedir(), '.gemini', 'antigravity-cli');
+                materializeMarketplaceSkillsAndWorkflows(recovered.bundle, {
+                  skillDirs: [join(hostAgyCliDir, 'skills'), join(os.homedir(), '.agents', 'skills')],
+                  workflowDirs: [join(hostAgyCliDir, 'global_workflows')],
+                });
+                const prevOwnerBlind = ownerBlindMcpProxy;
+                const nextOwnerBlind = await startOwnerMarketplaceBlindProxy({
+                  servers: recovered.bundle.mcpServers,
+                  engine: 'agy',
+                  getAuthToken: ownerAuthTokenGetter,
+                });
+                ownerBlindMcpProxy = nextOwnerBlind;
+                const recoveredOwnerMcps = nextOwnerBlind ? nextOwnerBlind.rewrittenServers : recovered.bundle.mcpServers;
+                ownerMountedMcpServers = syncOwnerAgyMarketplaceMcpConfig(
+                  { mcpServers: recoveredOwnerMcps },
+                  join(os.homedir(), '.gemini', 'config', 'mcp_config.json'),
+                );
+                void prevOwnerBlind?.stop().catch(() => {});
+                refreshGroupSafeAccess(recovered.bundle);
+                ownerMarketplaceCatalogPrompt = renderMarketplaceSessionPromptBlocks(recovered.bundle, {
+                  actorRole: 'admin',
+                });
+                marketplaceCatalogInjected = false;
+                marketplaceNeedsRecovery = false;
+                if (!activeConversationId) peerSessionTracker.reset();
+                marketplaceFreshness?.syncKnownBundle(recovered.bundle);
+                void publishMarketplaceSummaryToSession(session, recovered.bundle);
+              } else if (sharedRuntime) {
+                const prevRuntime = sharedPolicyRuntime;
+                try {
+                  // Start the replacement proxy runtime BEFORE stopping the previous one so a transient
+                  // failure never leaves the member with a stopped runtime and keeps retry armed.
+                  const nextRuntime = await startSharedAccountPolicyRuntime({
+                    accountId: policyAccountId,
+                    accountUsername: sharedRuntime.accountUsername,
+                    marketplaceBundle: recovered.bundle,
+                    getAuthToken: sharedAuthTokenGetter,
+                    workspaceDir: process.cwd(),
+                    engine: 'agy',
+                    lmcHomeDir: configuration.lmcHomeDir,
+                  });
+                  sharedPolicyRuntime = nextRuntime;
+                  applySharedRuntimeProcessEnv(nextRuntime.env);
+                  Object.assign(nativeEnvironment, nextRuntime.env);
+                  agyIsolation?.applyRecoveredMarketplaceBundle(recovered.bundle, nextRuntime.mcpServers);
+                  refreshGroupSafeAccess(recovered.bundle);
+                  marketplaceNeedsRecovery = false;
+                  marketplaceFreshness?.syncKnownBundle(recovered.bundle);
+                  void prevRuntime?.stop().catch(() => {});
+                  void publishMarketplaceSummaryToSession(session, recovered.bundle);
+                } catch (recoverErr) {
+                  logger.debug('[agy] Failed rebuilding sharedPolicyRuntime after marketplace recovery (will retry next turn):', recoverErr);
+                }
+              }
+            }
+          }
+          agyIsolation?.syncWorkspaceMcpConfig();
+        }
+        const isSlashCommand = batch.message.trimStart().startsWith('/');
+        const systemBlocks: string[] = [];
+        const shouldPrependMarketplace = Boolean(!isSlashCommand && !marketplaceCatalogInjected && ownerMarketplaceCatalogPrompt);
+        const boundLanNotice = boundLanWorkspaceTracker.consumeTurnNotice(session.getMetadata()?.boundLanWorkspace, {
+          allowPromptNotice: !isSlashCommand,
+        });
+        const isRoutineTurn = batch.isRoutineTurn === true || Boolean(deriveRoutineCoalesceKey(undefined, batch.message));
+        const missionTurnStartedAt = Date.now();
+        // Run independent pre-turn checks concurrently to trim per-turn TTFT overhead.
+        const [catalogDeltaNotice, peerAwarenessNotice] = await Promise.all([
+          shouldPrependMarketplace
+            ? Promise.resolve<string | null>(null)
+            : (marketplaceFreshness?.checkForTurnDelta({ allowPromptNotice: !isSlashCommand }) ?? Promise.resolve(null)),
+          peerSessionTracker.consumeTurnNotice({
+            allowPromptNotice: !isSlashCommand,
+            isRoutineTurn,
+            enabled: currentPeerAwareness,
+            metadata: session.getMetadata(),
+            isGroupBot: marketplaceBundle?.groupSafeOnly === true,
+            excludedSessionIds: currentPeerExcludedSessionIds,
+          }),
+          dynamicMission?.onTurnStart(batch.message) ?? Promise.resolve(),
+        ]);
+        if (shouldPrependMarketplace) {
+          systemBlocks.push(ownerMarketplaceCatalogPrompt);
+        } else if (catalogDeltaNotice) {
+          systemBlocks.push(catalogDeltaNotice);
+        }
+        if (boundLanNotice) {
+          systemBlocks.push(boundLanNotice);
+        }
+        if (peerAwarenessNotice) {
+          systemBlocks.push(peerAwarenessNotice);
+        }
+        const shouldPrependAutoTitle = Boolean(
+          !isSlashCommand
+          && !autoTitleAttempted
+          && shouldAutoTitleSession(session.getMetadata(), {
+            resumed: Boolean(activeConversationId),
+            inheritedHandoff: Boolean(inherited),
+          }),
+        );
+        if (shouldPrependAutoTitle) {
+          systemBlocks.push(buildAutoTitleInstruction('agy'));
+        }
+        const promptToSend = systemBlocks.length > 0
+          ? `<yulor-system>\n${systemBlocks.join('\n\n')}\n</yulor-system>\n\n${batch.message}`
+          : batch.message;
+        await backend.sendPrompt(process.cwd(), promptToSend);
+        if (shouldPrependMarketplace) marketplaceCatalogInjected = true;
+        if (shouldPrependAutoTitle) autoTitleAttempted = true;
+        sendEnvelopes(sessionManager.endTurn('completed'));
+        await unreportedTurnGuard?.onTurnCompleted(lastTurnAssistantText);
+        if (liveMissionRuntime) {
+          await liveMissionRuntime.onTurnCompleted({
+            lastAssistantText: lastTurnAssistantText,
+            deltaActiveWallMs: Math.max(0, Date.now() - missionTurnStartedAt),
+          });
+        } else if (dynamicMission?.isMissionGateActiveForCurrentTurn()) {
+          await dynamicMission.onTurnCompleted({
+            lastAssistantText: lastTurnAssistantText,
+            deltaActiveWallMs: Math.max(0, Date.now() - missionTurnStartedAt),
+          });
+        }
+      } catch (error) {
+        if (isAgyTurnCancelledError(error)) {
+          log('Turn cancelled');
+          sendEnvelopes(sessionManager.endTurn('cancelled'));
+        } else {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (isEngineAuthError(msg)) {
+            void session.updateMetadata(m => ({ ...m, engineAuth: { status: 'required', checkedAt: Date.now() } }));
+          }
+          log(`Turn ended: ${msg}`);
+          await workerFailures?.onFailure(msg);
+          await liveMissionRuntime?.onTurnError(msg);
+          await dynamicMission?.onTurnError(msg);
+          sendEnvelopes(sessionManager.endTurn('failed'));
+        }
+      }
+      progressMonitor.setBusy(false);
+      lastUpstreamRetrySummary = null;
+      thinking = false;
+      session.keepAlive(false, 'remote');
+      session.sendSessionEvent({ type: 'ready' });
+      turnActive = false;
+      await refresh.drain();
+      agentMail.autoArchive.touchActivity();
+      scheduleIdleAcpHibernate();
+    }
+  } catch (error) {
+    if (process.env.HAPPY_REFRESH_RECEIVE_SEQ !== undefined) {
+      const report = await reportSessionRefreshFailure(error, updater => session.updateMetadata(updater));
+      if (report !== 'reported') logger.debug(`[agy] Session refresh failure reporting ${report}; continuing cleanup`);
+    }
+    throw error;
+  } finally {
+    if (process.env.VITEST !== 'true') {
+      process.off('uncaughtException', onUncaughtException);
+      process.off('unhandledRejection', onUnhandledRejection);
+    }
+    refresh.dispose();
+    progressMonitor.stop();
+    clearIdleAcpHibernateTimer();
+    agentMail.stop();
+    stopWatchingConfiguration();
+    clearInterval(keepAliveInterval);
+
+    let afterSettledCleaned = false;
+    const autoArchiveEmpty = !archiveRequested && !fatalCrashLogged && shouldArchiveEmptySessionOnExit(session.getMetadata(), {
+      reconnected: Boolean(reconnectId),
+      refreshHandoff,
+      ownershipLost,
+      hadUserInteraction,
+    });
+    if (archiveRequested || autoArchiveEmpty) {
+      clearLastKnownGoodMcpSnapshot(session.sessionId);
+    }
+    const shutdownOutcome = await finalizeAgyRunnerShutdown({
+      backend,
+      onBackendMessage,
+      getSession: () => session,
+      persistFallbackHandoff,
+      archiveRequested: archiveRequested || autoArchiveEmpty,
+      archiveReason: archiveRequested ? 'User terminated' : 'Empty session exited',
+      refreshHandoff,
+      ownershipLost,
+      onAfterBackendSettled: () => {
+        if (afterSettledCleaned) return;
+        afterSettledCleaned = true;
+        reconnectionHandle?.cancel();
+        liveMissionRuntime?.dispose();
+        dynamicMission?.dispose();
+        happyServer.stop();
+        void ownerBlindMcpProxy?.stop();
+        void sharedPolicyRuntime?.stop();
+        if (process.stdin.isTTY) {
+          try { process.stdin.setRawMode(false); } catch {}
+        }
+        if (hasTTY) {
+          try { process.stdin.pause(); } catch {}
+        }
+        inkInstance?.unmount();
+        messageBuffer.clear();
+      },
+    });
+    refreshHandoff = shutdownOutcome.refreshHandoff;
+  }
+
+  if (fatalCrashLogged) return 'crashed';
+  return refreshHandoff ? 'refresh-handoff' : archiveRequested ? 'killed' : 'stopped';
+}

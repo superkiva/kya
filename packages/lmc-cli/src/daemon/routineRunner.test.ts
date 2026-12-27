@@ -1,0 +1,752 @@
+import axios from 'axios';
+import { describe, expect, it, vi } from 'vitest';
+import { createMemoryRoutineRunStateStore, runRoutineTick, startSessionRoutineRunner } from './routineRunner';
+import {
+    deriveRoutineCoalesceKey,
+    isRoutinePendingInQueue,
+    ROUTINES_KV_KEY,
+    type KvClient,
+    type ScheduledRoutine,
+} from '@/modules/yulor/routines';
+
+function createMemoryKv(): KvClient & { store: Map<string, { value: string; version: number }> } {
+    const store = new Map<string, { value: string; version: number }>();
+    return {
+        store,
+        async get(key) {
+            return store.get(key) ?? null;
+        },
+        async set(key, value, expectedVersion) {
+            const current = store.get(key);
+            const curVer = current ? current.version : -1;
+            if (curVer !== expectedVersion) {
+                return {
+                    ok: false,
+                    conflict: true,
+                    currentVersion: curVer,
+                    currentValue: current?.value ?? null,
+                };
+            }
+            const nextVer = curVer + 1;
+            if (value === null) store.delete(key);
+            else store.set(key, { value, version: nextVer });
+            return { ok: true, version: nextVer };
+        },
+    };
+}
+
+describe('daemon routineRunner', () => {
+    it('claims due routines once via CAS and records dispatch errors without crashing', async () => {
+        const kv = createMemoryKv();
+        const routine: ScheduledRoutine = {
+            id: 'rt-1',
+            title: 'Hourly check',
+            sessionId: 'sess-1',
+            prompt: 'check status',
+            scheduleKind: 'interval',
+            intervalMinutes: 60,
+            enabled: true,
+            lastRunAt: null,
+            lastBucket: null,
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [routine] }), -1);
+        const nowMs = new Date('2026-12-05T10:15:00Z').getTime();
+
+        const notifyError = vi.fn(async () => {});
+        const result = await runRoutineTick({
+            kv,
+            now: () => nowMs,
+            hasLocalSession: () => true,
+            dispatchLocal: async () => ({ delivered: false, error: 'session busy' }),
+            notifyError,
+        });
+        expect(result).toEqual({ claimed: 1, dispatched: 0, errors: 1 });
+        expect(notifyError).toHaveBeenCalledTimes(1);
+
+        // Same bucket is not re-claimed on subsequent tick
+        const second = await runRoutineTick({
+            kv,
+            now: () => nowMs + 60_000,
+            hasLocalSession: () => true,
+            dispatchLocal: async () => ({ delivered: true }),
+        });
+        expect(second).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+    });
+
+    it('supports 5-field cron with timezone, 5-minute restart catchup, and maxRuns auto-disable', async () => {
+        const kv = createMemoryKv();
+        // 2026-12-09 18:00 UTC (Wednesday)
+        const createdAt = Date.UTC(2026, 11, 9, 17, 50, 0);
+        const routine: ScheduledRoutine = {
+            id: 'rt-cron-fomc',
+            title: 'FOMC Alert',
+            sessionId: 'sess-quant',
+            prompt: 'Run pre-FOMC check',
+            scheduleKind: 'cron',
+            cronExpression: '0 18 9 12 *',
+            timezone: 'UTC',
+            maxRuns: 1,
+            runCount: 0,
+            createdAt,
+            enabled: true,
+            lastRunAt: null,
+            lastBucket: null,
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [routine] }), -1);
+
+        // Before trigger: should not fire
+        const before = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 9, 17, 59, 0),
+            hasLocalSession: () => true,
+            dispatchLocal: async () => ({ delivered: true }),
+        });
+        expect(before).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+
+        // Daemon restarts and comes back 2 minutes late (18:02 UTC): catchup fires once and auto-disables
+        const fired = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 9, 18, 2, 15),
+            hasLocalSession: () => true,
+            dispatchLocal: async () => ({ delivered: true }),
+        });
+        expect(fired).toEqual({ claimed: 1, dispatched: 1, errors: 0 });
+
+        const saved = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value);
+        expect(saved.routines[0].runCount).toBe(1);
+        expect(saved.routines[0].enabled).toBe(false);
+        expect(saved.routines[0].lastBucket).toBe('cron:2026-12-09T18:00@UTC');
+
+        // Subsequent tick never re-fires
+        const after = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 9, 18, 3, 0),
+            hasLocalSession: () => true,
+            dispatchLocal: async () => ({ delivered: true }),
+        });
+        expect(after).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+    });
+
+    it('does not retroactively fire a cron minute from before routine creation', async () => {
+        const kv = createMemoryKv();
+        // Created at 18:02 UTC for 18:00 UTC daily cron -> should wait for next day, not fire retroactively
+        const routine: ScheduledRoutine = {
+            id: 'rt-no-retro',
+            title: 'Evening check',
+            sessionId: 'sess-1',
+            prompt: 'Check evening state',
+            scheduleKind: 'cron',
+            cronExpression: '0 18 * * *',
+            timezone: 'UTC',
+            createdAt: Date.UTC(2026, 11, 9, 18, 2, 10),
+            enabled: true,
+            lastRunAt: null,
+            lastBucket: null,
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [routine] }), -1);
+
+        const tick = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 9, 18, 2, 30),
+            hasLocalSession: () => true,
+            dispatchLocal: async () => ({ delivered: true }),
+        });
+        expect(tick).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+    });
+
+    it('defers remote fallback during the local-owner grace window and takes over once elapsed', async () => {
+        const kv = createMemoryKv();
+        const createdAt = Date.UTC(2026, 11, 16, 9, 0, 0);
+        const routine: ScheduledRoutine = {
+            id: 'rt-owner-priority',
+            title: '15m regression patrol',
+            sessionId: 'sess-owner-host',
+            prompt: 'check nightly queue',
+            scheduleKind: 'cron',
+            cronExpression: '10 9 * * *',
+            timezone: 'UTC',
+            createdAt,
+            enabled: true,
+            lastRunAt: null,
+            lastBucket: null,
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [routine] }), -1);
+
+        const dispatchLocal = vi.fn(async () => ({ delivered: true }));
+        const dispatchRemote = vi.fn(async () => ({ delivered: true }));
+
+        // At 09:10:15 (15s after dueAt), a non-owning remote host defers to the owning host.
+        const remoteEarly = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 16, 9, 10, 15),
+            hasLocalSession: () => false,
+            dispatchLocal,
+            dispatchRemote,
+        });
+        expect(remoteEarly).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+        expect(dispatchRemote).not.toHaveBeenCalled();
+
+        // At 09:10:29 (still < 30s), remote host still defers; owning host at 09:10:20 would claim immediately.
+        const remoteStillEarly = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 16, 9, 10, 29),
+            hasLocalSession: () => false,
+            dispatchLocal,
+            dispatchRemote,
+        });
+        expect(remoteStillEarly).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+
+        // Once >= 30s past dueAt with owning host still absent, remote host steps in as failover.
+        const remoteFallback = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 16, 9, 10, 30),
+            hasLocalSession: () => false,
+            dispatchLocal,
+            dispatchRemote,
+        });
+        expect(remoteFallback).toEqual({ claimed: 1, dispatched: 1, errors: 0 });
+        expect(dispatchRemote).toHaveBeenCalledTimes(1);
+        expect(dispatchLocal).not.toHaveBeenCalled();
+    });
+
+    it('lets the owning local host claim immediately without waiting for the remote grace window', async () => {
+        const kv = createMemoryKv();
+        const routine: ScheduledRoutine = {
+            id: 'rt-local-immediate',
+            title: 'Immediate local check',
+            sessionId: 'sess-local',
+            prompt: 'run local check',
+            scheduleKind: 'cron',
+            cronExpression: '15 9 * * *',
+            timezone: 'UTC',
+            createdAt: Date.UTC(2026, 11, 16, 9, 0, 0),
+            enabled: true,
+            lastRunAt: null,
+            lastBucket: null,
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [routine] }), -1);
+
+        const dispatchLocal = vi.fn(async () => ({ delivered: true }));
+        const dispatchRemote = vi.fn(async () => ({ delivered: true }));
+        const localHit = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 16, 9, 15, 2),
+            hasLocalSession: (sid) => sid === 'sess-local',
+            dispatchLocal,
+            dispatchRemote,
+        });
+        expect(localHit).toEqual({ claimed: 1, dispatched: 1, errors: 0 });
+        expect(dispatchLocal).toHaveBeenCalledTimes(1);
+        expect(dispatchRemote).not.toHaveBeenCalled();
+    });
+
+    it('honors routine.timezone for daily and weekdays routines regardless of host timezone', async () => {
+        const kv = createMemoryKv();
+        // 03:30 Asia/Shanghai == 19:30 UTC of the previous calendar day.
+        const dailyRoutine: ScheduledRoutine = {
+            id: 'rt-daily-bjt',
+            title: 'BJT 03:30 Distillation',
+            sessionId: 'sess-ops',
+            prompt: 'Run distillation',
+            scheduleKind: 'daily',
+            timeOfDay: '03:30',
+            timezone: 'Asia/Shanghai',
+            createdAt: Date.UTC(2026, 11, 18, 18, 0, 0),
+            enabled: true,
+            lastRunAt: null,
+            lastBucket: null,
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [dailyRoutine] }), -1);
+
+        // At 03:30 UTC (= 11:30 Asia/Shanghai), MUST NOT fire (this was the UTC-host drift bug).
+        const wrongUtcTime = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 19, 3, 30, 0),
+            hasLocalSession: () => true,
+            dispatchLocal: async () => ({ delivered: true }),
+        });
+        expect(wrongUtcTime).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+
+        // At 19:32 UTC on 2026-12-18 (= 2026-12-19 03:32 Asia/Shanghai), fires once on the Shanghai bucket.
+        const exactBjtTime = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 18, 19, 32, 0),
+            hasLocalSession: () => true,
+            dispatchLocal: async () => ({ delivered: true }),
+        });
+        expect(exactBjtTime).toEqual({ claimed: 1, dispatched: 1, errors: 0 });
+        const saved = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value);
+        expect(saved.routines[0].lastBucket).toBe('daily:2026-12-19@03:30@Asia/Shanghai');
+
+        // Weekdays check across UTC/Shanghai weekend boundary:
+        // 2026-12-18 19:35 UTC is Saturday 03:35 in Asia/Shanghai -> MUST NOT fire even though UTC is Friday!
+        const weekdayRoutine: ScheduledRoutine = {
+            id: 'rt-wk-bjt',
+            title: 'BJT Weekday Check',
+            sessionId: 'sess-ops',
+            prompt: 'Weekday check',
+            scheduleKind: 'weekdays',
+            timeOfDay: '03:30',
+            timezone: 'Asia/Shanghai',
+            enabled: true,
+            lastRunAt: null,
+            lastBucket: null,
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [weekdayRoutine] }), saved.version ?? 1);
+        const kvReload = await kv.get(ROUTINES_KV_KEY);
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [weekdayRoutine] }), kvReload!.version);
+
+        const satBjtFriUtc = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 18, 19, 35, 0),
+            hasLocalSession: () => true,
+            dispatchLocal: async () => ({ delivered: true }),
+        });
+        expect(satBjtFriUtc).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+
+        // 2026-12-20 19:35 UTC is Monday 03:35 in Asia/Shanghai -> MUST fire even though UTC is Sunday!
+        const monBjtSunUtc = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 20, 19, 35, 0),
+            hasLocalSession: () => true,
+            dispatchLocal: async () => ({ delivered: true }),
+        });
+        expect(monBjtSunUtc).toEqual({ claimed: 1, dispatched: 1, errors: 0 });
+        const savedWk = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value);
+        expect(savedWk.routines[0].lastBucket).toBe('weekdays:2026-12-21@03:30@Asia/Shanghai');
+    });
+
+    it('supports across-midnight catch-up for late-night daily/weekdays routines in target timezone', async () => {
+        const kv = createMemoryKv();
+        // Friday 23:30 Asia/Shanghai (2026-12-18 15:30 UTC), checked at Saturday 00:15 Asia/Shanghai (2026-12-18 16:15 UTC).
+        const routine: ScheduledRoutine = {
+            id: 'rt-midnight-catchup',
+            title: 'Late Friday Check',
+            sessionId: 'sess-ops',
+            prompt: 'Nightly summary',
+            scheduleKind: 'weekdays',
+            timeOfDay: '23:30',
+            timezone: 'Asia/Shanghai',
+            createdAt: Date.UTC(2026, 11, 18, 12, 0, 0),
+            enabled: true,
+            lastRunAt: null,
+            lastBucket: null,
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [routine] }), -1);
+
+        const caughtUp = await runRoutineTick({
+            kv,
+            now: () => Date.UTC(2026, 11, 18, 16, 15, 0),
+            hasLocalSession: () => true,
+            dispatchLocal: async () => ({ delivered: true }),
+        });
+        expect(caughtUp).toEqual({ claimed: 1, dispatched: 1, errors: 0 });
+        const saved = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value);
+        expect(saved.routines[0].lastBucket).toBe('weekdays:2026-12-18@23:30@Asia/Shanghai');
+    });
+
+    it('auto-wakes archived target session, separates dispatch from execution verification, and marks verified on real reply', async () => {
+        const kv = createMemoryKv();
+        const store = createMemoryRoutineRunStateStore();
+        const routine: ScheduledRoutine = {
+            id: 'rt-stage-c-wake',
+            title: 'Archived Worker Patrol',
+            sessionId: 'sess-archived',
+            prompt: 'Run patrol',
+            scheduleKind: 'daily',
+            timeOfDay: '09:00',
+            timezone: 'UTC',
+            createdAt: Date.UTC(2026, 11, 22, 8, 0, 0),
+            enabled: true,
+            lastRunAt: null,
+            lastBucket: null,
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [routine] }), -1);
+
+        let isLive = false;
+        const wakeSession = vi.fn(async () => {
+            isLive = true;
+            return { ok: true };
+        });
+        const dispatchLocal = vi.fn(async () => ({ delivered: true, localId: 'msg-wake-1' }));
+        let probeState = { found: true, started: false, completed: false };
+        const inspectExecution = vi.fn(async () => probeState);
+
+        let now = Date.UTC(2026, 11, 22, 9, 0, 5);
+        const tick1 = await runRoutineTick({
+            kv,
+            now: () => now,
+            hasLocalSession: () => true,
+            isSessionLive: () => isLive,
+            wakeSession,
+            dispatchLocal,
+            inspectExecution,
+            stateStore: store,
+            sleep: async () => {},
+        });
+        expect(tick1).toEqual({ claimed: 1, dispatched: 1, errors: 0 });
+        expect(wakeSession).toHaveBeenCalledWith('sess-archived');
+        expect(dispatchLocal).toHaveBeenCalledTimes(1);
+
+        // Immediately after dispatch: lastStatus is still null (not prematurely ok), lastStage is dispatched.
+        let saved = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value).routines[0];
+        expect(saved.lastStatus).toBeNull();
+        expect(saved.lastStage).toBe('dispatched');
+
+        // Agent starts working (tool call observed): transitions to running, no re-dispatch.
+        now += 15_000;
+        probeState = { found: true, started: true, completed: false };
+        const tick2 = await runRoutineTick({
+            kv,
+            now: () => now,
+            hasLocalSession: () => true,
+            isSessionLive: () => isLive,
+            wakeSession,
+            dispatchLocal,
+            inspectExecution,
+            stateStore: store,
+        });
+        expect(tick2).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+        saved = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value).routines[0];
+        expect(saved.lastStage).toBe('running');
+        expect(saved.lastStatus).toBeNull();
+
+        // Agent outputs final reply: transitions to verified + lastStatus='ok'.
+        now += 15_000;
+        probeState = { found: true, started: true, completed: true };
+        const tick3 = await runRoutineTick({
+            kv,
+            now: () => now,
+            hasLocalSession: () => true,
+            isSessionLive: () => isLive,
+            wakeSession,
+            dispatchLocal,
+            inspectExecution,
+            stateStore: store,
+        });
+        expect(tick3).toEqual({ claimed: 0, dispatched: 0, errors: 0, verified: 1 });
+        saved = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value).routines[0];
+        expect(saved.lastStatus).toBe('ok');
+        expect(saved.lastStage).toBe('verified');
+        expect(saved.lastVerifiedAt).toBe(now);
+        expect(dispatchLocal).toHaveBeenCalledTimes(1);
+    });
+
+    it('retries transient wake/delivery failures with backoff and recovers cleanly across restart', async () => {
+        const kv = createMemoryKv();
+        const store = createMemoryRoutineRunStateStore();
+        const routine: ScheduledRoutine = {
+            id: 'rt-stage-c-retry',
+            title: 'Retryable Patrol',
+            sessionId: 'sess-flaky',
+            prompt: 'Check status',
+            scheduleKind: 'cron',
+            cronExpression: '0 10 * * *',
+            timezone: 'UTC',
+            createdAt: Date.UTC(2026, 11, 22, 9, 0, 0),
+            enabled: true,
+            lastRunAt: null,
+            lastBucket: null,
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [routine] }), -1);
+
+        let isLive = false;
+        let wakeCalls = 0;
+        const wakeSession = vi.fn(async () => {
+            wakeCalls++;
+            if (wakeCalls === 1) return { ok: false, error: 'temporary concurrency busy' };
+            isLive = true;
+            return { ok: true };
+        });
+        const dispatchLocal = vi.fn(async () => ({ delivered: true, localId: 'msg-retry-2' }));
+        const notifyError = vi.fn(async () => {});
+
+        // Missed by 45 minutes (within expanded 120-min cron catchup window)
+        let now = Date.UTC(2026, 11, 22, 10, 45, 0);
+        const tick1 = await runRoutineTick({
+            kv,
+            now: () => now,
+            hasLocalSession: () => true,
+            isSessionLive: () => isLive,
+            wakeSession,
+            dispatchLocal,
+            inspectExecution: async () => ({ found: true, started: false, completed: false }),
+            stateStore: store,
+            notifyError,
+            retryBackoffsMs: [30_000, 60_000],
+            sleep: async () => {},
+        });
+        expect(tick1).toEqual({ claimed: 1, dispatched: 0, errors: 1 });
+        expect(notifyError).not.toHaveBeenCalled();
+        let saved = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value).routines[0];
+        expect(saved.lastStage).toBe('retrying');
+        expect(saved.lastStatus).toBeNull();
+
+        // Before backoff elapses: does not retry yet
+        now += 20_000;
+        const tickBeforeBackoff = await runRoutineTick({
+            kv,
+            now: () => now,
+            hasLocalSession: () => true,
+            isSessionLive: () => isLive,
+            wakeSession,
+            dispatchLocal,
+            inspectExecution: async () => ({ found: true, started: false, completed: false }),
+            stateStore: store,
+            notifyError,
+            retryBackoffsMs: [30_000, 60_000],
+            sleep: async () => {},
+        });
+        expect(tickBeforeBackoff).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+        expect(dispatchLocal).not.toHaveBeenCalled();
+
+        // After backoff elapses (simulating daemon restart via persisted store): wakes & dispatches once
+        now += 15_000;
+        const tickRetry = await runRoutineTick({
+            kv,
+            now: () => now,
+            hasLocalSession: () => true,
+            isSessionLive: () => isLive,
+            wakeSession,
+            dispatchLocal,
+            inspectExecution: async () => ({ found: true, started: true, completed: true }),
+            stateStore: store,
+            notifyError,
+            retryBackoffsMs: [30_000, 60_000],
+            sleep: async () => {},
+        });
+        expect(tickRetry).toEqual({ claimed: 0, dispatched: 1, errors: 0, retried: 1 });
+        expect(dispatchLocal).toHaveBeenCalledTimes(1);
+
+        // Next tick verifies completion
+        now += 15_000;
+        const tickVerify = await runRoutineTick({
+            kv,
+            now: () => now,
+            hasLocalSession: () => true,
+            isSessionLive: () => isLive,
+            wakeSession,
+            dispatchLocal,
+            inspectExecution: async () => ({ found: true, started: true, completed: true }),
+            stateStore: store,
+            notifyError,
+        });
+        expect(tickVerify).toEqual({ claimed: 0, dispatched: 0, errors: 0, verified: 1 });
+        saved = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value).routines[0];
+        expect(saved.lastStatus).toBe('ok');
+        expect(saved.lastStage).toBe('verified');
+        expect(saved.lastAttempts).toBe(2);
+    });
+
+    it('never double-dispatches an already-started run on execution timeout; marks error and notifies instead', async () => {
+        const kv = createMemoryKv();
+        const store = createMemoryRoutineRunStateStore();
+        const routine: ScheduledRoutine = {
+            id: 'rt-stage-c-no-dup',
+            title: 'Long Running Job',
+            sessionId: 'sess-slow',
+            prompt: 'Run heavy report',
+            scheduleKind: 'daily',
+            timeOfDay: '11:00',
+            timezone: 'UTC',
+            createdAt: Date.UTC(2026, 11, 22, 10, 0, 0),
+            enabled: true,
+            lastRunAt: null,
+            lastBucket: null,
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [routine] }), -1);
+
+        const dispatchLocal = vi.fn(async () => ({ delivered: true, localId: 'msg-slow-1' }));
+        const notifyError = vi.fn(async () => {});
+
+        let now = Date.UTC(2026, 11, 22, 11, 0, 0);
+        await runRoutineTick({
+            kv,
+            now: () => now,
+            hasLocalSession: () => true,
+            isSessionLive: () => true,
+            wakeSession: async () => ({ ok: true }),
+            dispatchLocal,
+            inspectExecution: async () => ({ found: true, started: true, completed: false }),
+            stateStore: store,
+            notifyError,
+            executionTimeoutMs: 60_000,
+        });
+
+        // Tick 2: marks running
+        now += 15_000;
+        await runRoutineTick({
+            kv,
+            now: () => now,
+            hasLocalSession: () => true,
+            isSessionLive: () => true,
+            wakeSession: async () => ({ ok: true }),
+            dispatchLocal,
+            inspectExecution: async () => ({ found: true, started: true, completed: false }),
+            stateStore: store,
+            notifyError,
+            executionTimeoutMs: 60_000,
+        });
+
+        // Tick 3: exceeds executionTimeoutMs -> fails cleanly WITHOUT re-dispatching
+        now += 60_000;
+        const tickTimeout = await runRoutineTick({
+            kv,
+            now: () => now,
+            hasLocalSession: () => true,
+            isSessionLive: () => true,
+            wakeSession: async () => ({ ok: true }),
+            dispatchLocal,
+            inspectExecution: async () => ({ found: true, started: true, completed: false }),
+            stateStore: store,
+            notifyError,
+            executionTimeoutMs: 60_000,
+        });
+        expect(tickTimeout).toEqual({ claimed: 0, dispatched: 0, errors: 1 });
+        expect(dispatchLocal).toHaveBeenCalledTimes(1);
+        expect(notifyError).toHaveBeenCalledTimes(1);
+        const saved = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value).routines[0];
+        expect(saved.lastStatus).toBe('error');
+        expect(saved.lastStage).toBe('error');
+    });
+
+    it('disables session routine polling immediately after HTTP 403 on routines KV (e.g. group-bot session)', async () => {
+        vi.useFakeTimers();
+        const getSpy = vi.spyOn(axios, 'get').mockRejectedValue(
+            Object.assign(new Error('Forbidden'), { isAxiosError: true, response: { status: 403 } }),
+        );
+        try {
+            const stop = startSessionRoutineRunner({
+                token: 'group-bot-session-token',
+                sessionId: 'sess-group-bot',
+                serverUrl: 'http://127.0.0.1:4193',
+                deliverSelf: async () => true,
+            });
+            await vi.advanceTimersByTimeAsync(12_500);
+            expect(getSpy).toHaveBeenCalledTimes(1);
+
+            // Subsequent 30s intervals must NOT poll again once disabled by 403
+            await vi.advanceTimersByTimeAsync(120_000);
+            expect(getSpy).toHaveBeenCalledTimes(1);
+            stop();
+        } finally {
+            getSpy.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it('keeps polling after transient HTTP 401 Authentication failed, but stops on 401 Invalid token', async () => {
+        vi.useFakeTimers();
+        const getSpy = vi.spyOn(axios, 'get')
+            .mockRejectedValueOnce(Object.assign(new Error('Auth failed'), { isAxiosError: true, response: { status: 401, data: { error: 'Authentication failed' } } }))
+            .mockRejectedValueOnce(Object.assign(new Error('Unauthorized'), { isAxiosError: true, response: { status: 401, data: { error: 'Invalid token' } } }));
+        try {
+            const stop = startSessionRoutineRunner({
+                token: 'member-session-token',
+                sessionId: 'sess-member',
+                serverUrl: 'http://127.0.0.1:4193',
+                deliverSelf: async () => true,
+            });
+            // First tick at 12s gets transient 401 Authentication failed -> keeps polling
+            await vi.advanceTimersByTimeAsync(12_500);
+            expect(getSpy).toHaveBeenCalledTimes(1);
+
+            // Second tick at +30s gets 401 Invalid token -> permanently disables polling
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(getSpy).toHaveBeenCalledTimes(2);
+
+            await vi.advanceTimersByTimeAsync(90_000);
+            expect(getSpy).toHaveBeenCalledTimes(2);
+            stop();
+        } finally {
+            getSpy.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it('skips duplicate dispatch and preserves maxRuns when the same routine is already waiting in the session queue', async () => {
+        const kv = createMemoryKv();
+        const t0 = Date.UTC(2026, 11, 22, 13, 0, 0);
+        const routine: ScheduledRoutine = {
+            id: 'rt-patrol-001',
+            title: 'Patrol Mirror Sync',
+            sessionId: 'sess-patrol',
+            prompt: 'Check encrypted mirror sync progress and verify checksum state.',
+            scheduleKind: 'interval',
+            intervalMinutes: 30,
+            maxRuns: 2,
+            runCount: 1,
+            createdAt: t0 - 60 * 60_000,
+            enabled: true,
+            lastRunAt: t0 - 31 * 60_000,
+            lastBucket: `interval:${Math.floor((t0 - 31 * 60_000) / (30 * 60_000))}`,
+            lastStatus: 'error',
+            lastError: 'previous transient error',
+        };
+        await kv.set(ROUTINES_KV_KEY, JSON.stringify({ version: 1, routines: [routine] }), -1);
+
+        const dispatchLocal = vi.fn(async () => ({ delivered: true }));
+        const skipped = await runRoutineTick({
+            kv,
+            now: () => t0,
+            hasLocalSession: () => true,
+            isAlreadyQueued: async () => true,
+            dispatchLocal,
+        });
+        expect(skipped).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+        expect(dispatchLocal).not.toHaveBeenCalled();
+
+        const afterSkip = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value).routines[0];
+        expect(afterSkip.runCount).toBe(1);
+        expect(afterSkip.enabled).toBe(true);
+        expect(afterSkip.lastRunAt).toBe(t0);
+        expect(afterSkip.lastBucket).toBe(`interval:${Math.floor(t0 / (30 * 60_000))}`);
+        expect(afterSkip.lastStatus).toBe('error');
+        expect(afterSkip.lastError).toBe('previous transient error');
+
+        // Immediate retry in the same bucket stays skipped without re-dispatching
+        const sameBucket = await runRoutineTick({
+            kv,
+            now: () => t0 + 15_000,
+            hasLocalSession: () => true,
+            isAlreadyQueued: async () => false,
+            dispatchLocal,
+        });
+        expect(sameBucket).toEqual({ claimed: 0, dispatched: 0, errors: 0 });
+
+        // Once the queue drains and the next 30m bucket arrives, it dispatches normally and consumes run #2
+        const nextBucket = await runRoutineTick({
+            kv,
+            now: () => t0 + 31 * 60_000,
+            hasLocalSession: () => true,
+            isAlreadyQueued: async () => false,
+            dispatchLocal,
+        });
+        expect(nextBucket).toEqual({ claimed: 1, dispatched: 1, errors: 0 });
+        expect(dispatchLocal).toHaveBeenCalledTimes(1);
+        const afterNext = JSON.parse((await kv.get(ROUTINES_KV_KEY))!.value).routines[0];
+        expect(afterNext.runCount).toBe(2);
+        expect(afterNext.enabled).toBe(false);
+        expect(afterNext.lastStatus).toBe('ok');
+        expect(afterNext.lastError).toBeNull();
+    });
+
+    it('derives routine coalesce keys strictly for routines and detects pending queue copies across new and legacy formats', () => {
+        expect(deriveRoutineCoalesceKey({ routineId: 'rt-1' }, 'any text')).toBe('routine:rt-1');
+        expect(deriveRoutineCoalesceKey({ displayText: '[定时巡检 · 同步巡检] body' }, 'body')).toBe('routine-title:同步巡检');
+        expect(deriveRoutineCoalesceKey(undefined, '[scheduled routine · Nightly Patrol]\nCheck')).toBe('routine-title:Nightly Patrol');
+        // Ordinary human messages pasting a routine prefix in plain text must NOT coalesce
+        expect(deriveRoutineCoalesceKey(undefined, '[定时巡检 · 同步巡检] 人工提问')).toBeUndefined();
+        expect(deriveRoutineCoalesceKey({ displayText: '继续执行' }, '继续执行')).toBeUndefined();
+
+        const routine = {
+            id: 'rt-001',
+            title: 'Mirror Check',
+            prompt: 'Inspect the encrypted payloads mirror state and verify checksums.',
+        };
+        expect(isRoutinePendingInQueue([{ key: 'k1', preview: 'unrelated', coalesceKey: 'routine:rt-001' }], routine)).toBe(true);
+        expect(isRoutinePendingInQueue([{ key: 'k2', preview: 'unrelated', coalesceKey: 'routine-title:Mirror Check' }], routine)).toBe(true);
+        expect(isRoutinePendingInQueue([{ key: 'k3', preview: 'Inspect the encrypted payloads mirror state and verify checksums.' }], routine)).toBe(true);
+        expect(isRoutinePendingInQueue([{ key: 'k4', preview: 'normal user prompt' }], routine)).toBe(false);
+    });
+});

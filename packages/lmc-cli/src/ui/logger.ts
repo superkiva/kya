@@ -1,0 +1,480 @@
+/**
+ * Design decisions:
+ * - Logging should be done only through file for debugging, otherwise we might disturb the claude session when in interactive mode
+ * - Use info for logs that are useful to the user - this is our UI
+ * - File output location: ~/.handy/logs/<date time in local timezone>.log
+ */
+
+import chalk from 'chalk'
+import { appendFileSync } from 'fs'
+import { appendFile } from 'node:fs/promises'
+import { inspect } from 'node:util'
+import { configuration } from '@/configuration'
+import { existsSync, readdirSync, statSync } from 'node:fs'
+import { join, basename } from 'node:path'
+// Note: readDaemonState is imported lazily inside listDaemonLogFiles() to avoid
+// circular dependency: logger.ts ↔ persistence.ts
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`
+}
+
+function pad3(n: number): string {
+  return n < 10 ? `00${n}` : n < 100 ? `0${n}` : `${n}`
+}
+
+/**
+ * Consistent date/time formatting functions (fast numeric formatting avoids
+ * per-line Intl.DateTimeFormat allocation on hot logging paths).
+ */
+function createTimestampForFilename(date: Date = new Date()): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}-${pad2(date.getHours())}-${pad2(date.getMinutes())}-${pad2(date.getSeconds())}-pid-${process.pid}`
+}
+
+function createTimestampForLogEntry(date: Date = new Date()): string {
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}.${pad3(date.getMilliseconds())}`
+}
+
+function getSessionLogPath(): string {
+  const timestamp = createTimestampForFilename()
+  const filename = configuration.isDaemonProcess ? `${timestamp}-daemon.log` : `${timestamp}.log`
+  return join(configuration.logsDir, filename)
+}
+
+const LOG_FLUSH_INTERVAL_MS = 100
+const LOG_FLUSH_MAX_BYTES = 16 * 1024
+const LOG_QUEUE_MAX_BYTES = 2 * 1024 * 1024
+
+class Logger {
+  private dangerouslyUnencryptedServerLoggingUrl: string | undefined
+  private pendingLines: string[] = []
+  private pendingBytes = 0
+  private inFlightChunk: string | null = null
+  private flushTimer: ReturnType<typeof setTimeout> | null = null
+  private flushing = false
+  private exitHookRegistered = false
+
+  constructor(
+    public readonly logFilePath = getSessionLogPath()
+  ) {
+    // Remote logging enabled only when explicitly set with server URL
+    if (process.env.DANGEROUSLY_LOG_TO_SERVER_FOR_AI_AUTO_DEBUGGING 
+      && process.env.LMC_SERVER_URL) {
+      this.dangerouslyUnencryptedServerLoggingUrl = process.env.LMC_SERVER_URL
+      console.log(chalk.yellow('[REMOTE LOGGING] Sending logs to server for AI debugging'))
+    }
+  }
+
+  private ensureExitFlushHook(): void {
+    if (this.exitHookRegistered) return
+    this.exitHookRegistered = true
+    process.once('exit', () => {
+      this.flushSync()
+    })
+  }
+
+  /** Synchronously flush any buffered (and unconfirmed in-flight) production log lines to disk. */
+  flushSync(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = null
+    }
+    const prefix = this.inFlightChunk ?? ''
+    this.inFlightChunk = null
+    const suffix = this.pendingLines.length > 0 ? this.pendingLines.join('') : ''
+    this.pendingLines = []
+    this.pendingBytes = 0
+    const chunk = prefix + suffix
+    if (!chunk) return
+    try {
+      appendFileSync(this.logFilePath, chunk)
+    } catch {
+      // Fail silently in production to avoid disturbing active sessions
+    }
+  }
+
+  private scheduleAsyncFlush(): void {
+    if (this.flushing) return
+    if (this.pendingBytes >= LOG_FLUSH_MAX_BYTES) {
+      if (this.flushTimer) {
+        clearTimeout(this.flushTimer)
+        this.flushTimer = null
+      }
+      this.drainAsync()
+      return
+    }
+    if (this.flushTimer) return
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null
+      this.drainAsync()
+    }, LOG_FLUSH_INTERVAL_MS)
+    if (typeof this.flushTimer.unref === 'function') {
+      this.flushTimer.unref()
+    }
+  }
+
+  private drainAsync(): void {
+    if (this.flushing || this.pendingLines.length === 0) return
+    this.flushing = true
+    const chunk = this.pendingLines.join('')
+    this.pendingLines = []
+    this.pendingBytes = 0
+    this.inFlightChunk = chunk
+    void appendFile(this.logFilePath, chunk)
+      .catch(() => {
+        // Fail silently in production to avoid disturbing active sessions
+      })
+      .finally(() => {
+        if (this.inFlightChunk === chunk) {
+          this.inFlightChunk = null
+        }
+        this.flushing = false
+        if (this.pendingLines.length > 0) {
+          this.scheduleAsyncFlush()
+        }
+      })
+  }
+
+  // Use local timezone for simplicity of locating the logs,
+  // in practice you will not need absolute timestamps
+  localTimezoneTimestamp(): string {
+    return createTimestampForLogEntry()
+  }
+
+  debug(message: string, ...args: unknown[]): void {
+    this.logToFile(`[${this.localTimezoneTimestamp()}]`, message, ...args)
+
+    // NOTE: @kirill does not think its a good ideas,
+    // as it will break us using claude in interactive mode.
+    // Instead simply open the debug file in a new editor window.
+    //
+    // Also log to console in development mode
+    // if (process.env.DEBUG) {
+    //   this.logToConsole('debug', '', message, ...args)
+    // }
+  }
+
+  debugLargeJson(
+    message: string,
+    object: unknown,
+    maxStringLength: number = 100,
+    maxArrayLength: number = 10,
+  ): void {
+    if (!process.env.DEBUG) {
+      return
+    }
+
+    // Some of our messages are huge, but we still want to show them in the logs
+    const truncateStrings = (obj: unknown): unknown => {
+      if (typeof obj === 'string') {
+        return obj.length > maxStringLength 
+          ? obj.substring(0, maxStringLength) + '... [truncated for logs]'
+          : obj
+      }
+      
+      if (Array.isArray(obj)) {
+        const truncatedArray = obj.map(item => truncateStrings(item)).slice(0, maxArrayLength)
+        if (obj.length > maxArrayLength) {
+          truncatedArray.push(`... [truncated array for logs up to ${maxArrayLength} items]` as unknown)
+        }
+        return truncatedArray
+      }
+      
+      if (obj && typeof obj === 'object') {
+        const result: Record<string, unknown> = {}
+        for (const [key, value] of Object.entries(obj)) {
+          if (key === 'usage') {
+            // Drop usage, not generally useful for debugging
+            continue
+          }
+          result[key] = truncateStrings(value)
+        }
+        return result
+      }
+      
+      return obj
+    }
+
+    const truncatedObject = truncateStrings(object)
+    const json = JSON.stringify(truncatedObject, null, 2)
+    this.logToFile(`[${this.localTimezoneTimestamp()}]`, message, '\n', json)
+  }
+  
+  info(message: string, ...args: unknown[]): void {
+    this.logToConsole('info', '', message, ...args)
+    this.debug(message, args)
+  }
+  
+  infoDeveloper(message: string, ...args: unknown[]): void {
+    // Always write to debug
+    this.debug(message, ...args)
+    
+    // Write to info if DEBUG mode is on
+    if (process.env.DEBUG) {
+      this.logToConsole('info', '[DEV]', message, ...args)
+    }
+  }
+  
+  warn(message: string, ...args: unknown[]): void {
+    this.logToConsole('warn', '', message, ...args)
+    this.debug(`[WARN] ${message}`, ...args)
+  }
+  
+  getLogPath(): string {
+    return this.logFilePath
+  }
+  
+  private logToConsole(level: 'debug' | 'error' | 'info' | 'warn', prefix: string, message: string, ...args: unknown[]): void {
+    const safeArgs = args.map(sanitizeConsoleLogArg)
+    switch (level) {
+      case 'debug': {
+        console.log(chalk.gray(prefix), redactLogSecrets(message), ...safeArgs)
+        break
+      }
+
+      case 'error': {
+        console.error(chalk.red(prefix), redactLogSecrets(message), ...safeArgs)
+        break
+      }
+
+      case 'info': {
+        console.log(chalk.blue(prefix), redactLogSecrets(message), ...safeArgs)
+        break
+      }
+
+      case 'warn': {
+        console.log(chalk.yellow(prefix), redactLogSecrets(message), ...safeArgs)
+        break
+      }
+
+      default: {
+        this.debug('Unknown log level:', level)
+        console.log(chalk.blue(prefix), redactLogSecrets(message), ...safeArgs)
+        break
+      }
+    }
+  }
+
+  private async sendToRemoteServer(level: string, message: string, ...args: unknown[]): Promise<void> {
+    if (!this.dangerouslyUnencryptedServerLoggingUrl) return
+    
+    try {
+      await fetch(this.dangerouslyUnencryptedServerLoggingUrl + '/logs-combined-from-cli-and-mobile-for-simple-ai-debugging', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level,
+          message: redactLogSecrets(`${message} ${args.map(formatLogArg).join(' ')}`),
+          source: 'cli',
+          platform: process.platform
+        })
+      })
+    } catch (error) {
+      // Silently fail to avoid disrupting the session
+    }
+  }
+
+  private logToFile(prefix: string, message: string, ...args: unknown[]): void {
+    const formattedArgs = args.length > 0 ? ` ${args.map(formatLogArg).join(' ')}` : ''
+    const logLine = redactLogSecrets(`${prefix} ${message}${formattedArgs}\n`)
+    
+    // Send to remote server if configured
+    if (this.dangerouslyUnencryptedServerLoggingUrl) {
+      const level = prefix.startsWith('[') && prefix.endsWith(']') ? 'debug' : 'info'
+      // Fire and forget, with explicit .catch to prevent unhandled rejection
+      this.sendToRemoteServer(level, message, ...args).catch(() => {
+        // Silently ignore remote logging errors to prevent loops
+      })
+    }
+    
+    if (process.env.DEBUG) {
+      try {
+        appendFileSync(this.logFilePath, logLine)
+      } catch (appendError) {
+        console.error('[DEV MODE ONLY THROWING] Failed to append to log file:', appendError)
+        throw appendError
+      }
+      return
+    }
+
+    // Production: batch writes asynchronously to avoid blocking the event loop
+    // (and avoid holding persistent file handles that block Windows cleanup).
+    if (this.pendingBytes + logLine.length > LOG_QUEUE_MAX_BYTES) {
+      const droppedBytes = this.pendingBytes
+      const marker = `[${this.localTimezoneTimestamp()}] [WARN] Dropped ${droppedBytes} buffered log bytes due to queue overflow\n`
+      this.pendingLines = [marker]
+      this.pendingBytes = marker.length
+    }
+    this.ensureExitFlushHook()
+    this.pendingLines.push(logLine)
+    this.pendingBytes += logLine.length
+    this.scheduleAsyncFlush()
+  }
+}
+
+const BEARER_SECRET_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}\b/gi
+
+export function redactLogSecrets(text: string): string {
+  return text.replace(BEARER_SECRET_RE, '$1[REDACTED]')
+}
+
+function summarizeAxiosError(err: Record<string, unknown>): string {
+  const response = err.response && typeof err.response === 'object' ? (err.response as Record<string, unknown>) : null
+  const config = err.config && typeof err.config === 'object' ? (err.config as Record<string, unknown>) : null
+  const status = typeof response?.status === 'number' ? response.status : (typeof err.status === 'number' ? err.status : undefined)
+  const code = typeof err.code === 'string' ? err.code : undefined
+  const method = typeof config?.method === 'string' ? config.method.toUpperCase() : undefined
+  const rawUrl = typeof config?.url === 'string' ? config.url : undefined
+  const url = rawUrl ? rawUrl.split('?', 1)[0] : undefined
+  const message = typeof err.message === 'string' ? err.message : 'Request failed'
+  let dataSnippet: string | undefined
+  if (response?.data !== undefined) {
+    try {
+      const raw = typeof response.data === 'string' ? response.data : JSON.stringify(response.data)
+      if (raw) dataSnippet = raw.length > 400 ? `${raw.slice(0, 400)}…` : raw
+    } catch {
+      // Ignore non-serializable response payload
+    }
+  }
+  const summary: Record<string, unknown> = { message }
+  if (status !== undefined) summary.status = status
+  if (code) summary.code = code
+  if (method) summary.method = method
+  if (url) summary.url = url
+  if (dataSnippet) summary.data = dataSnippet
+  return `AxiosError ${inspect(summary, { depth: 2, breakLength: 160 })}`
+}
+
+function isAxiosErrorLike(arg: unknown): arg is Record<string, unknown> {
+  if (!arg || typeof arg !== 'object') return false
+  const rec = arg as Record<string, unknown>
+  return rec.isAxiosError === true || (arg instanceof Error && 'config' in rec && ('response' in rec || 'request' in rec))
+}
+
+function isPlainRecord(arg: unknown): arg is Record<string, unknown> {
+  if (!arg || typeof arg !== 'object' || Array.isArray(arg)) return false
+  const proto = Object.getPrototypeOf(arg)
+  return proto === Object.prototype || proto === null
+}
+
+function replaceNestedAxiosErrors(arg: unknown, depth: number = 0): { replaced: boolean; value: unknown } {
+  if (isAxiosErrorLike(arg)) {
+    return { replaced: true, value: summarizeAxiosError(arg) }
+  }
+  if (depth >= 2 || !arg || typeof arg !== 'object') {
+    return { replaced: false, value: arg }
+  }
+  if (Array.isArray(arg)) {
+    let changed = false
+    const next = arg.map((item) => {
+      const res = replaceNestedAxiosErrors(item, depth + 1)
+      if (res.replaced) changed = true
+      return res.value
+    })
+    return changed ? { replaced: true, value: next } : { replaced: false, value: arg }
+  }
+  if (isPlainRecord(arg)) {
+    let changed = false
+    const next: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(arg)) {
+      const res = replaceNestedAxiosErrors(v, depth + 1)
+      if (res.replaced) changed = true
+      next[k] = res.value
+    }
+    return changed ? { replaced: true, value: next } : { replaced: false, value: arg }
+  }
+  return { replaced: false, value: arg }
+}
+
+function sanitizeConsoleLogArg(arg: unknown): unknown {
+  if (typeof arg === 'string') return redactLogSecrets(arg)
+  if (isAxiosErrorLike(arg)) return redactLogSecrets(summarizeAxiosError(arg))
+  const nested = replaceNestedAxiosErrors(arg)
+  if (nested.replaced) {
+    return redactLogSecrets(inspect(nested.value, { depth: 5, breakLength: 120 }))
+  }
+  return arg
+}
+
+export function formatLogArg(arg: unknown): string {
+  if (typeof arg === 'string') return arg
+  if (isAxiosErrorLike(arg)) return summarizeAxiosError(arg)
+  const nested = replaceNestedAxiosErrors(arg)
+  return inspect(nested.value, { depth: 5, breakLength: 120 })
+}
+
+// Will be initialized immideately on startup
+export let logger = new Logger()
+
+/**
+ * Information about a log file on disk
+ */
+export type LogFileInfo = {
+  file: string;
+  path: string;
+  modified: Date;
+};
+
+/**
+ * List daemon log files in descending modification time order.
+ * Returns up to `limit` entries; empty array if none.
+ */
+export async function listDaemonLogFiles(limit: number = 50): Promise<LogFileInfo[]> {
+  try {
+    const logsDir = configuration.logsDir;
+    if (!existsSync(logsDir)) {
+      return [];
+    }
+
+    const logs = readdirSync(logsDir)
+      .filter(file => file.endsWith('-daemon.log'))
+      .map(file => {
+        const fullPath = join(logsDir, file);
+        const stats = statSync(fullPath);
+        return { file, path: fullPath, modified: stats.mtime } as LogFileInfo;
+      })
+      .sort((a, b) => b.modified.getTime() - a.modified.getTime());
+
+    // Prefer the path persisted by the daemon if present (return 0th element if present)
+    try {
+      // Lazy import to avoid circular dependency: logger.ts ↔ persistence.ts
+      const { readDaemonState } = await import('@/persistence');
+      const state = await readDaemonState();
+
+      if (!state) {
+        return logs;
+      }
+
+      if (state.daemonLogPath && existsSync(state.daemonLogPath)) {
+        const stats = statSync(state.daemonLogPath);
+        const persisted: LogFileInfo = {
+          file: basename(state.daemonLogPath),
+          path: state.daemonLogPath,
+          modified: stats.mtime
+        };
+        const idx = logs.findIndex(l => l.path === persisted.path);
+        if (idx >= 0) {
+          const [found] = logs.splice(idx, 1);
+          logs.unshift(found);
+        } else {
+          logs.unshift(persisted);
+        }
+      }
+    } catch {
+      // Ignore errors reading daemon state; fall back to directory listing
+    }
+
+    return logs.slice(0, Math.max(0, limit));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Get the most recent daemon log file, or null if none exist.
+ */
+export async function getLatestDaemonLog(): Promise<LogFileInfo | null> {
+  const [latest] = await listDaemonLogFiles(1);
+  return latest || null;
+}

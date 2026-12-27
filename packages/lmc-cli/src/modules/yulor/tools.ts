@@ -1,0 +1,3009 @@
+import axios from 'axios';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import os from 'node:os';
+import { dirname, isAbsolute, relative, resolve as resolvePath } from 'node:path';
+import { invokeLanCompanionAction, YULOR_COMPANION_VERSION, type LanCompanionAction } from '@/daemon/lanCompanion';
+import {
+    mergeMachineQuotaSnapshots,
+    type AccountQuotaProvider,
+    type AccountQuotaWindow,
+    type MachineQuotaSourceEntry,
+    type PoeBalance,
+} from 'lmc-wire';
+import { configuration } from '@/configuration';
+import { hasAccountQuotaSource, readDashboardQuota } from '@/daemon/accountQuota';
+import { readConcurrencyLimits } from '@/daemon/concurrencyLimits';
+import {
+    buildLocalMachineCapabilities,
+    buildMachineConcurrencySnapshot,
+    parseMachineCapabilitiesEnvelope,
+    sanitizeMachineCapabilityEntry,
+    type CompactModelCatalogs,
+    type MachineCapabilityEntry,
+    type MachineConcurrencySnapshot,
+} from '@/daemon/machineCapabilities';
+import { createPoeBalanceReader } from '@/daemon/poeBalance';
+import { sampleMachineCpu, sampleMachineMemory } from '@/daemon/machineResources';
+import type { AgentMailClient, DirectoryEntry } from '@/modules/agentMail/agentMail';
+import { readPersistedSessions } from '@/persistence';
+import {
+    createHttpKvClient,
+    dispatchPromptToLocalSession,
+    isValidTimeZone,
+    MACHINE_CAPABILITIES_KV_KEY,
+    mutateRoutinesWithCas,
+    parseCronExpression,
+    QUOTA_KV_KEY,
+    readRoutinesFromKv,
+    type KvClient,
+    type ScheduledRoutine,
+} from './routines';
+import { postSessionPushEvent } from './pushEvent';
+
+export type YulorToolResponse = { text: string; isError: boolean };
+
+const MAX_RESPONSE_CHARS = 32_000;
+
+function compactJson(value: unknown, maxChars = MAX_RESPONSE_CHARS): string {
+    const raw = JSON.stringify(value, null, 2);
+    if (raw.length <= maxChars) return raw;
+    return raw.slice(0, maxChars) + `\n... (truncated ${raw.length - maxChars} chars; narrow query/limit for full details)`;
+}
+
+function extractHttpError(error: unknown, fallback: string): string {
+    if (axios.isAxiosError(error)) {
+        const status = error.response?.status;
+        const data = error.response?.data as Record<string, any> | undefined;
+        const baseMsg = data?.errorDetail?.message || data?.error || error.message;
+        let msg = String(baseMsg || fallback);
+        if (Array.isArray(data?.issues) && data.issues.length > 0 && !msg.includes('(')) {
+            const detail = data.issues
+                .slice(0, 4)
+                .map((it: any) => (it?.path && it.path !== '(root)' ? `${it.path}: ${it.message}` : String(it?.message ?? '')))
+                .filter(Boolean)
+                .join('; ');
+            if (detail) msg = `${msg} (${detail})`;
+        }
+        return status ? `HTTP ${status}: ${msg}` : msg;
+    }
+    return error instanceof Error ? error.message : fallback;
+}
+
+export interface YulorAccountModelPolicy {
+    allowedModels?: Partial<Record<'claude' | 'codex' | 'agy', string[]>>;
+    allowedEffortLevels?: string[];
+    modelEffortLevels?: Partial<Record<'claude' | 'codex' | 'agy', Record<string, string[]>>>;
+    allowFastMode?: boolean;
+    workerOnlyEngines?: Array<'claude' | 'codex' | 'agy'>;
+    workerOnlyModels?: Partial<Record<'claude' | 'codex' | 'agy', string[]>>;
+}
+
+export interface YulorEngineQuotaHeadroom {
+    fiveHourRemainingPct?: number;
+    sevenDayRemainingPct?: number;
+    status: 'ok' | 'low' | 'exhausted' | 'unknown';
+}
+
+export interface YulorHardwareHeadroom {
+    status: 'ok' | 'busy' | 'tight';
+    memoryAvailablePct?: number;
+    cpuIdlePct?: number | null;
+}
+
+export interface YulorAdminHardware extends YulorHardwareHeadroom {
+    memoryTotalGb?: number;
+    memoryAvailableGb?: number;
+    cpuCores?: number | null;
+    cpuUsagePct?: number | null;
+    load1m?: number | null;
+}
+
+export interface MemberWorkerDispatchCapabilities {
+    modelsByEngine?: Partial<Record<'claude' | 'codex' | 'agy', string[]>>;
+    effortLevels?: string[];
+    effortLevelsByModel?: Partial<Record<'claude' | 'codex' | 'agy', Record<string, string[]>>>;
+}
+
+export function buildMemberDispatchCapabilities(
+    policy: YulorAccountModelPolicy | null | undefined,
+): MemberWorkerDispatchCapabilities | null {
+    if (!policy) return null;
+    const engines = ['claude', 'codex', 'agy'] as const;
+    const modelsByEngine: Partial<Record<'claude' | 'codex' | 'agy', string[]>> = {};
+    for (const eng of engines) {
+        const interactive = Array.isArray(policy.allowedModels?.[eng]) ? policy.allowedModels![eng]! : [];
+        const workerExtra = Array.isArray(policy.workerOnlyModels?.[eng]) ? policy.workerOnlyModels![eng]! : [];
+        if (interactive.length > 0) {
+            modelsByEngine[eng] = Array.from(new Set([...interactive, ...workerExtra].filter(Boolean)));
+        }
+    }
+    const effortLevels = Array.isArray(policy.allowedEffortLevels) && policy.allowedEffortLevels.length > 0
+        ? Array.from(new Set(policy.allowedEffortLevels.filter(Boolean)))
+        : undefined;
+    const effortLevelsByModel = policy.modelEffortLevels && Object.keys(policy.modelEffortLevels).length > 0
+        ? policy.modelEffortLevels
+        : undefined;
+    const hasModels = Object.keys(modelsByEngine).length > 0;
+    if (!hasModels && !effortLevels && !effortLevelsByModel) return null;
+    return {
+        ...(hasModels ? { modelsByEngine } : {}),
+        ...(effortLevels ? { effortLevels } : {}),
+        ...(effortLevelsByModel ? { effortLevelsByModel } : {}),
+    };
+}
+
+export function sanitizeQuotaHeadroomForMember(
+    headroom: Record<string, YulorEngineQuotaHeadroom> | undefined,
+): Record<string, { status: YulorEngineQuotaHeadroom['status'] }> | undefined {
+    if (!headroom) return undefined;
+    const out: Record<string, { status: YulorEngineQuotaHeadroom['status'] }> = {};
+    for (const [eng, val] of Object.entries(headroom)) {
+        if (val && typeof val.status === 'string') {
+            out[eng] = { status: val.status };
+        }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function sanitizeHardwareHeadroomForMember(
+    headroom: YulorHardwareHeadroom | undefined,
+): { status: YulorHardwareHeadroom['status'] } | undefined {
+    if (!headroom || typeof headroom.status !== 'string') return undefined;
+    return { status: headroom.status };
+}
+
+function foldEgressIntoCliAvailability(
+    cliAvailability: Record<string, unknown> | object | undefined,
+    egressStatus: Record<string, string> | undefined,
+): Record<string, unknown> | undefined {
+    if (!cliAvailability) return undefined;
+    const base = { ...(cliAvailability as Record<string, unknown>) };
+    if (!egressStatus) return base;
+    for (const [eng, st] of Object.entries(egressStatus)) {
+        if (st === 'unreachable' || st === 'region_restricted') {
+            base[eng] = false;
+        }
+    }
+    return base;
+}
+
+export interface YulorMachineSummary {
+    id: string;
+    active: boolean;
+    activeAt: number;
+    updatedAt: number;
+    name?: string;
+    platform?: string;
+    canExecute?: boolean;
+    allowedEngines?: string[];
+    agentVersion?: string;
+    concurrencyLimits?: { accountLimit: number; machineTotalLimit?: number };
+    currentAccountActive?: number;
+    cliAvailability?: Record<string, unknown>;
+    modelCatalogs?: Record<string, unknown>;
+    egressStatus?: Record<string, string>;
+    quotaHeadroom?: Record<string, YulorEngineQuotaHeadroom>;
+    hardware?: YulorAdminHardware;
+    hardwareHeadroom?: YulorHardwareHeadroom;
+}
+
+const GIB_BYTES = 1024 ** 3;
+const MIB_BYTES = 1024 ** 2;
+
+async function sampleLocalAdminHardware(): Promise<YulorAdminHardware | null> {
+    try {
+        const [mem, cpu] = await Promise.all([
+            sampleMachineMemory().catch(() => null),
+            Promise.resolve(sampleMachineCpu()),
+        ]);
+        const hasMem = Boolean(mem && mem.totalBytes > 0);
+        const hasCpu = Boolean(cpu && cpu.cores > 0);
+        if (!hasMem && !hasCpu) return null;
+        const memPct = hasMem ? Math.round((mem!.availableBytes / mem!.totalBytes) * 1000) / 10 : undefined;
+        const memFloor = hasMem
+            ? (mem!.totalBytes < 4 * GIB_BYTES ? 512 * MIB_BYTES : Math.max(Math.round(1.5 * GIB_BYTES), Math.floor(mem!.totalBytes * 0.08)))
+            : 0;
+        const cpuUsage = hasCpu ? Math.round(cpu!.usagePct * 10) / 10 : undefined;
+        const cpuIdle = cpuUsage !== undefined ? Math.max(0, Math.min(100, Math.round((100 - cpuUsage) * 10) / 10)) : undefined;
+        const memTight = hasMem && (mem!.availableBytes < memFloor || (memPct !== undefined && memPct < 12));
+        const cpuTight = cpuUsage !== undefined && cpuUsage >= 90;
+        const memBusy = memPct !== undefined && memPct < 22;
+        const cpuBusy = cpuUsage !== undefined && cpuUsage >= 75;
+        const status: 'ok' | 'busy' | 'tight' =
+            (memTight || cpuTight)
+                ? 'tight'
+                : (memBusy || cpuBusy)
+                    ? 'busy'
+                    : 'ok';
+        return {
+            status,
+            ...(hasMem ? {
+                memoryTotalGb: Math.round((mem!.totalBytes / GIB_BYTES) * 10) / 10,
+                memoryAvailableGb: Math.round((mem!.availableBytes / GIB_BYTES) * 10) / 10,
+                memoryAvailablePct: memPct,
+            } : {}),
+            ...(hasCpu ? {
+                cpuCores: cpu!.cores,
+                cpuUsagePct: cpuUsage,
+                cpuIdlePct: cpuIdle,
+                ...(typeof cpu!.load1m === 'number' ? { load1m: cpu!.load1m } : {}),
+            } : {}),
+        };
+    } catch {
+        return null;
+    }
+}
+
+export interface YulorToolPort {
+    sessionId: string;
+    sessionTitle(): string;
+    machineId(): string | null;
+    actorRole?: 'admin' | 'member';
+    isSharedRuntime?: boolean;
+    webappUrl: string;
+    kv: KvClient;
+    /** Live sessions by default. Anything that counts concurrency must not ask for inactive ones. */
+    listDirectorySessions(options?: { includeInactive?: boolean }): Promise<DirectoryEntry[]>;
+    sendMail(toSessionId: string, text: string): Promise<{ ok: boolean; error?: string }>;
+    readLocalQuota(force?: boolean): Promise<unknown | null>;
+    readLocalCapabilities?: () => Promise<MachineCapabilityEntry | null> | MachineCapabilityEntry | null;
+    readLocalConcurrencyLimits?: () => { maxOwner: number; maxSharedAccount: number; maxMachineTotal: number } | null;
+    hubWorkerSessionIds?: () => string[];
+    readPoeBalance(): Promise<unknown | null>;
+    fetchMachines(): Promise<YulorMachineSummary[]>;
+    /** Effective model/worker-only policy captured from `/v1/lmc/shared-machines` for non-admin sessions. */
+    readAccountModelPolicy?: () => YulorAccountModelPolicy | null;
+    /** Opaque self-machine label captured from `/v1/lmc/shared-machines` for non-admin sessions. */
+    readSelfOpaqueMachineName?: () => string | null;
+    queryUsage(params: { startTime: number; endTime: number; groupBy: 'hour' | 'day' }): Promise<unknown>;
+    sendPushEvent(sessionId: string, payload: { kind: 'done' | 'permission' | 'question'; title: string; body: string; data?: Record<string, unknown> }): Promise<unknown>;
+    listFiles(limit: number): Promise<unknown>;
+    dispatchRoutinePrompt(routine: ScheduledRoutine): Promise<{ delivered: boolean; channel?: string; error?: string }>;
+    marketplaceRequest(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<unknown>;
+    lanSshRequest?(method: 'GET' | 'POST' | 'DELETE', machineId: string, suffix?: string, body?: unknown): Promise<unknown>;
+    createSshSetupTicket?(targetOs: 'windows' | 'macos' | 'linux'): Promise<Record<string, any>>;
+}
+
+const poeReader = createPoeBalanceReader();
+
+export function createHttpYulorPort(opts: {
+    token: string;
+    sessionId: string;
+    sessionTitle: () => string;
+    machineId: () => string | null;
+    hubWorkerSessionIds?: () => string[];
+    mail: AgentMailClient | null;
+    deliverSelf?: (prompt: string, title: string, routineId?: string) => Promise<boolean> | boolean;
+    actorRole?: 'admin' | 'member';
+    isSharedRuntime?: boolean;
+    serverUrl?: string;
+    webappUrl?: string;
+}): YulorToolPort {
+    const base = (opts.serverUrl ?? configuration.serverUrl).replace(/\/$/, '');
+    const webappUrl = (opts.webappUrl ?? configuration.webappUrl).replace(/\/$/, '');
+    const actorRole: 'admin' | 'member' = opts.actorRole ?? (opts.isSharedRuntime ? 'member' : 'admin');
+    const isSharedRuntime = Boolean(opts.isSharedRuntime);
+    const authHeaders = { Authorization: `Bearer ${opts.token}`, 'Content-Type': 'application/json' };
+    const kv = createHttpKvClient(opts.token, base);
+    let latestAccountModelPolicy: YulorAccountModelPolicy | null = null;
+    let latestSelfOpaqueMachineName: string | null = null;
+
+    return {
+        sessionId: opts.sessionId,
+        sessionTitle: opts.sessionTitle,
+        machineId: opts.machineId,
+        actorRole,
+        isSharedRuntime,
+        webappUrl,
+        kv,
+        async listDirectorySessions(options) {
+            if (!opts.mail) return [];
+            return opts.mail.list(options);
+        },
+        async sendMail(toSessionId: string, text: string) {
+            if (!opts.mail) return { ok: false, error: 'Agent mail is unavailable' };
+            return opts.mail.send(toSessionId, text, 1);
+        },
+        async readLocalQuota(force = false) {
+            if (actorRole !== 'admin' || !hasAccountQuotaSource()) return null;
+            try {
+                return await readDashboardQuota(force);
+            } catch {
+                return null;
+            }
+        },
+        async readLocalCapabilities() {
+            try {
+                const machineId = opts.machineId() || os.hostname();
+                return buildLocalMachineCapabilities({
+                    machineId,
+                    includeAccountSlots: actorRole === 'admin' && !isSharedRuntime,
+                });
+            } catch {
+                return null;
+            }
+        },
+        readLocalConcurrencyLimits() {
+            if (actorRole !== 'admin' || isSharedRuntime) return null;
+            try {
+                const limits = readConcurrencyLimits(null, configuration.lmcHomeDir);
+                return {
+                    maxOwner: limits.maxOwner,
+                    maxSharedAccount: limits.maxSharedAccount,
+                    maxMachineTotal: limits.maxMachineTotal,
+                };
+            } catch {
+                return null;
+            }
+        },
+        ...(opts.hubWorkerSessionIds ? { hubWorkerSessionIds: opts.hubWorkerSessionIds } : {}),
+        async readPoeBalance() {
+            if (actorRole !== 'admin') return null;
+            try {
+                return await poeReader();
+            } catch {
+                return null;
+            }
+        },
+        async fetchMachines() {
+            if (isSharedRuntime) {
+                const res = await axios.get<{
+                    machines?: Array<{
+                        id: string;
+                        name?: string;
+                        platform?: string;
+                        active?: boolean;
+                        lastActiveAt?: number;
+                        canExecute?: boolean;
+                        allowedEngines?: string[];
+                        agentVersion?: string;
+                        concurrencyLimits?: { accountLimit: number; machineTotalLimit?: number };
+                        currentAccountActive?: number;
+                        cliAvailability?: Record<string, unknown>;
+                        modelCatalogs?: Record<string, unknown>;
+                        egressStatus?: Record<string, string>;
+                        quotaHeadroom?: Record<string, YulorEngineQuotaHeadroom>;
+                        hardwareHeadroom?: YulorHardwareHeadroom;
+                    }>;
+                    modelPolicy?: YulorAccountModelPolicy;
+                }>(
+                    `${base}/v1/lmc/shared-machines`,
+                    { headers: authHeaders, timeout: 15_000 },
+                );
+                latestAccountModelPolicy = res.data?.modelPolicy ?? null;
+                const list = Array.isArray(res.data?.machines) ? res.data.machines : [];
+                const selfId = opts.machineId();
+                const selfEntry = selfId ? list.find((m) => m.id === selfId) : undefined;
+                if (selfEntry && typeof selfEntry.name === 'string' && selfEntry.name.trim()) {
+                    latestSelfOpaqueMachineName = selfEntry.name.trim();
+                }
+                return list.map((m) => ({
+                    id: m.id,
+                    name: m.name,
+                    platform: m.platform,
+                    active: Boolean(m.active),
+                    activeAt: typeof m.lastActiveAt === 'number' ? m.lastActiveAt : 0,
+                    updatedAt: typeof m.lastActiveAt === 'number' ? m.lastActiveAt : 0,
+                    canExecute: m.canExecute,
+                    allowedEngines: m.allowedEngines,
+                    agentVersion: m.agentVersion,
+                    concurrencyLimits: m.concurrencyLimits,
+                    ...(typeof m.currentAccountActive === 'number' && Number.isFinite(m.currentAccountActive) && m.currentAccountActive >= 0
+                        ? { currentAccountActive: Math.floor(m.currentAccountActive) }
+                        : {}),
+                    ...(m.cliAvailability ? { cliAvailability: m.cliAvailability } : {}),
+                    ...(m.modelCatalogs ? { modelCatalogs: m.modelCatalogs } : {}),
+                    ...(m.egressStatus ? { egressStatus: m.egressStatus } : {}),
+                    ...(m.quotaHeadroom ? { quotaHeadroom: m.quotaHeadroom } : {}),
+                    ...(m.hardwareHeadroom ? { hardwareHeadroom: m.hardwareHeadroom } : {}),
+                }));
+            }
+            const [res, hardwareRes] = await Promise.all([
+                axios.get<Array<{ id: string; active: boolean; activeAt: number; updatedAt: number }>>(
+                    `${base}/v1/machines`,
+                    { headers: authHeaders, timeout: 15_000 },
+                ),
+                axios.get<{ machines?: Record<string, YulorAdminHardware> }>(
+                    `${base}/v1/lmc/machines/hardware`,
+                    { headers: authHeaders, timeout: 5_000 },
+                ).catch(() => null),
+            ]);
+            const list = Array.isArray(res.data) ? res.data : [];
+            const hardwareByMachine = hardwareRes?.data?.machines && typeof hardwareRes.data.machines === 'object'
+                ? hardwareRes.data.machines
+                : {};
+            const selfId = opts.machineId();
+            let localHardwareFallback: YulorAdminHardware | null = null;
+            if (selfId && !hardwareByMachine[selfId]) {
+                localHardwareFallback = await sampleLocalAdminHardware();
+            }
+            return list.map((m) => {
+                const hw = hardwareByMachine[m.id] ?? (m.id === selfId && m.active ? localHardwareFallback ?? undefined : undefined);
+                return {
+                    ...m,
+                    ...(hw ? { hardware: hw } : {}),
+                };
+            });
+        },
+        readAccountModelPolicy() {
+            return latestAccountModelPolicy;
+        },
+        readSelfOpaqueMachineName() {
+            return latestSelfOpaqueMachineName;
+        },
+        async queryUsage(params) {
+            const res = await axios.post(
+                `${base}/v1/usage/query`,
+                params,
+                { headers: authHeaders, timeout: 15_000 },
+            );
+            return res.data;
+        },
+        async sendPushEvent(sessionId, payload) {
+            return postSessionPushEvent({
+                token: opts.token,
+                sessionId,
+                payload,
+                serverUrl: base,
+            });
+        },
+        async listFiles(limit: number) {
+            if (isSharedRuntime) {
+                const res = await axios.get(
+                    `${base}/v1/lmc/runtime/${encodeURIComponent(opts.sessionId)}/published-files`,
+                    { params: { limit }, headers: authHeaders, timeout: 15_000 },
+                );
+                return res.data;
+            }
+            const res = await axios.get(
+                `${base}/v1/files`,
+                { params: { limit }, headers: authHeaders, timeout: 15_000 },
+            );
+            return res.data;
+        },
+        async dispatchRoutinePrompt(routine: ScheduledRoutine) {
+            if (routine.sessionId === opts.sessionId && opts.deliverSelf) {
+                const ok = await opts.deliverSelf(`[定时巡检 · ${routine.title}]\n${routine.prompt}`, routine.title, routine.id);
+                if (ok) return { delivered: true, channel: 'current-session' };
+            }
+            if (!isSharedRuntime) {
+                const local = await dispatchPromptToLocalSession(opts.token, routine.sessionId, routine.prompt, routine.title, base, { routineId: routine.id });
+                if (local.delivered) return local;
+            }
+            if (opts.mail && routine.sessionId !== opts.sessionId) {
+                const sent = await opts.mail.send(
+                    routine.sessionId,
+                    `[定时巡检 · ${routine.title}]\n${routine.prompt}`,
+                    1,
+                    { kind: 'routine', routineTitle: routine.title, routineId: routine.id },
+                );
+                if (sent.ok) return { delivered: true, channel: 'agent-mail' };
+                return { delivered: false, error: sent.error };
+            }
+            return { delivered: false, error: 'Target session is unavailable for immediate routine dispatch' };
+        },
+        async marketplaceRequest(method, routePath, body) {
+            const res = await axios.request({
+                method,
+                url: `${base}${routePath}`,
+                headers: {
+                    Authorization: `Bearer ${opts.token}`,
+                    ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+                },
+                data: body,
+                timeout: body !== undefined ? 30_000 : 15_000,
+                maxBodyLength: 16 * 1024 * 1024,
+                maxContentLength: 16 * 1024 * 1024,
+            });
+            return res.data;
+        },
+        async lanSshRequest(method, machineId, suffix = '', body) {
+            const pathSuffix = suffix ? (suffix.startsWith('/') ? suffix : `/${suffix}`) : '';
+            const timeout = pathSuffix.includes('/companion/install')
+                ? 125_000
+                : pathSuffix.includes('/companion') && method === 'DELETE'
+                    ? 45_000
+                    : method === 'POST'
+                        ? 28_000
+                        : 15_000;
+            const res = await axios.request({
+                method,
+                url: `${base}/v1/lmc/machines/${encodeURIComponent(machineId)}/ssh${pathSuffix}`,
+                headers: {
+                    Authorization: `Bearer ${opts.token}`,
+                    ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+                },
+                data: body,
+                timeout,
+            });
+            return res.data;
+        },
+        async createSshSetupTicket(targetOs) {
+            const res = await axios.request({
+                method: 'POST',
+                url: `${base}/v1/lmc/ssh/setup-ticket`,
+                headers: {
+                    Authorization: `Bearer ${opts.token}`,
+                    'Content-Type': 'application/json',
+                },
+                data: { targetOs },
+                timeout: 15_000,
+            });
+            return res.data;
+        },
+    };
+}
+
+function assertAdminGovernance(port: YulorToolPort, toolLabel: string): YulorToolResponse | null {
+    if (port.actorRole === 'member' || port.isSharedRuntime) {
+        return {
+            isError: true,
+            text: `Refused: ${toolLabel} requires host administrator privileges.`,
+        };
+    }
+    return null;
+}
+
+type QuotaSourceKind = 'local-daemon-source' | 'kv-snapshot' | 'merged-local-and-kv' | 'none';
+
+interface KvMachineQuotaRecord {
+    host: string;
+    publishedAt: number;
+    providers: AccountQuotaProvider[];
+}
+
+function parseQuotaSnapshotProviders(raw: unknown): AccountQuotaProvider[] | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const providers = (raw as { providers?: unknown }).providers;
+    if (!Array.isArray(providers)) return null;
+    return providers as AccountQuotaProvider[];
+}
+
+function extractKvQuotaMachines(raw: unknown): Record<string, KvMachineQuotaRecord> | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    if (!obj.machines || typeof obj.machines !== 'object' || Array.isArray(obj.machines)) return null;
+    const out: Record<string, KvMachineQuotaRecord> = {};
+    for (const [mId, val] of Object.entries(obj.machines as Record<string, unknown>)) {
+        if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+        const entry = val as Record<string, unknown>;
+        if (!Array.isArray(entry.providers)) continue;
+        out[mId] = {
+            host: typeof entry.host === 'string' && entry.host ? entry.host : mId,
+            publishedAt: typeof entry.publishedAt === 'number' && Number.isFinite(entry.publishedAt) ? entry.publishedAt : 0,
+            providers: entry.providers as AccountQuotaProvider[],
+        };
+    }
+    return Object.keys(out).length > 0 ? out : null;
+}
+
+async function resolveMergedQuotaSnapshot(
+    port: YulorToolPort,
+    forceRefresh: boolean,
+    isNonAdmin: boolean,
+): Promise<{ providerQuota: unknown; quotaSource: QuotaSourceKind }> {
+    if (isNonAdmin) {
+        return { providerQuota: null, quotaSource: 'none' };
+    }
+    const [localQuota, cachedKv] = await Promise.all([
+        port.readLocalQuota(forceRefresh).catch(() => null),
+        port.kv.get(QUOTA_KV_KEY).catch(() => null),
+    ]);
+    let kvQuota: unknown = null;
+    if (cachedKv?.value) {
+        try {
+            kvQuota = JSON.parse(cachedKv.value);
+        } catch {
+            kvQuota = null;
+        }
+    }
+
+    const localProviders = parseQuotaSnapshotProviders(localQuota);
+    const kvMachines = extractKvQuotaMachines(kvQuota);
+    const kvProviders = parseQuotaSnapshotProviders(kvQuota);
+
+    if (localProviders && (kvMachines || kvProviders)) {
+        const selfId = port.machineId() || 'local';
+        const selfHost = os.hostname();
+        const entries: MachineQuotaSourceEntry[] = [];
+        if (kvMachines) {
+            for (const [mId, entry] of Object.entries(kvMachines)) {
+                entries.push({
+                    machineId: mId,
+                    machineName: entry.host,
+                    snapshot: { providers: entry.providers },
+                });
+            }
+        } else if (kvProviders) {
+            const kvObj = kvQuota as Record<string, unknown>;
+            const sourceMachineId = typeof kvObj.sourceMachineId === 'string' && kvObj.sourceMachineId
+                ? kvObj.sourceMachineId
+                : 'kv-snapshot';
+            const sourceHost = typeof kvObj.sourceHost === 'string' && kvObj.sourceHost
+                ? kvObj.sourceHost
+                : undefined;
+            entries.push({
+                machineId: sourceMachineId,
+                machineName: sourceHost,
+                snapshot: { providers: kvProviders },
+            });
+        }
+        entries.push({
+            machineId: selfId,
+            machineName: selfHost,
+            snapshot: {
+                providers: localProviders,
+                refreshing: Boolean((localQuota as { refreshing?: unknown } | null)?.refreshing),
+            },
+        });
+        const merged = mergeMachineQuotaSnapshots(entries);
+        const machinesBreakdown = kvMachines
+            ? {
+                ...kvMachines,
+                [selfId]: {
+                    host: selfHost,
+                    publishedAt: Date.now(),
+                    providers: localProviders,
+                },
+            }
+            : undefined;
+        return {
+            providerQuota: {
+                ...merged,
+                ...(machinesBreakdown ? { machines: machinesBreakdown } : {}),
+            },
+            quotaSource: 'merged-local-and-kv',
+        };
+    }
+
+    if (localQuota) {
+        return { providerQuota: localQuota, quotaSource: 'local-daemon-source' };
+    }
+    if (kvQuota) {
+        return { providerQuota: kvQuota, quotaSource: 'kv-snapshot' };
+    }
+    return { providerQuota: null, quotaSource: 'none' };
+}
+
+async function resolveMachineCapabilities(
+    port: YulorToolPort,
+    isNonAdmin: boolean,
+): Promise<Record<string, MachineCapabilityEntry>> {
+    const [kvEntry, localRaw] = await Promise.all([
+        isNonAdmin ? Promise.resolve(null) : port.kv.get(MACHINE_CAPABILITIES_KV_KEY).catch(() => null),
+        port.readLocalCapabilities
+            ? Promise.resolve(port.readLocalCapabilities()).catch(() => null)
+            : Promise.resolve(null),
+    ]);
+    const machines = parseMachineCapabilitiesEnvelope(kvEntry?.value);
+    const selfMachineId = port.machineId();
+    const local = sanitizeMachineCapabilityEntry(localRaw, selfMachineId ?? undefined);
+    if (local) {
+        const existing = machines[local.machineId];
+        if (existing) {
+            const mergedCatalogs: CompactModelCatalogs = {
+                ...(existing.modelCatalogs.claude ? { claude: existing.modelCatalogs.claude } : {}),
+                ...(existing.modelCatalogs.codex ? { codex: existing.modelCatalogs.codex } : {}),
+                ...(existing.modelCatalogs.agy ? { agy: existing.modelCatalogs.agy } : {}),
+                ...(local.modelCatalogs.claude ? { claude: local.modelCatalogs.claude } : {}),
+                ...(local.modelCatalogs.codex ? { codex: local.modelCatalogs.codex } : {}),
+                ...(local.modelCatalogs.agy ? { agy: local.modelCatalogs.agy } : {}),
+            };
+            const preferDaemonVersion = (daemonVer?: string, sessionVer?: string): string => {
+                if (!daemonVer) return sessionVer ?? '';
+                if (!sessionVer) return daemonVer;
+                const parse = (v: string) => v.split('.').map((n) => Number.parseInt(n, 10) || 0);
+                const d = parse(daemonVer);
+                const s = parse(sessionVer);
+                for (let i = 0; i < Math.max(d.length, s.length); i++) {
+                    if ((d[i] ?? 0) !== (s[i] ?? 0)) return (d[i] ?? 0) > (s[i] ?? 0) ? daemonVer : sessionVer;
+                }
+                return daemonVer;
+            };
+            machines[local.machineId] = {
+                ...existing,
+                ...local,
+                agentVersion: preferDaemonVersion(existing.agentVersion, local.agentVersion),
+                modelCatalogs: mergedCatalogs,
+                ...(local.concurrency ?? existing.concurrency ? { concurrency: local.concurrency ?? existing.concurrency } : {}),
+            };
+        } else {
+            machines[local.machineId] = local;
+        }
+    }
+    return machines;
+}
+
+interface MachineConcurrencyView {
+    currentAccountActive: number;
+    activeTotal?: number;
+    activeOwner?: number;
+    activeShared?: number;
+    maxOwner?: number;
+    maxSharedAccount?: number;
+    maxMachineTotal?: number;
+    ownerRemaining?: number | null;
+    machineRemaining?: number | null;
+    accountLimit?: number;
+    accountRemaining?: number | null;
+    machineTotalLimit?: number;
+    unlimited: boolean;
+}
+
+interface CurrentAccountConcurrencySummary {
+    totalActiveSessions: number;
+    activeByMachine: Record<string, number>;
+    activeHubWorkers?: {
+        liveCount: number;
+        totalBound: number;
+        liveSessionIds: string[];
+    };
+}
+
+function buildAccountAndMachineConcurrency(params: {
+    port: YulorToolPort;
+    isNonAdmin: boolean;
+    visibleSessions: DirectoryEntry[];
+    capabilitiesByMachine: Record<string, MachineCapabilityEntry>;
+    machines?: Array<{
+        id: string;
+        name?: string;
+        concurrencyLimits?: { accountLimit: number; machineTotalLimit?: number };
+        currentAccountActive?: number;
+    }>;
+}): {
+    perMachine: Record<string, MachineConcurrencyView>;
+    currentAccountConcurrency: CurrentAccountConcurrencySummary;
+} {
+    const { port, isNonAdmin, visibleSessions, capabilitiesByMachine, machines = [] } = params;
+    const selfMachineId = port.machineId();
+    const selfHost = os.hostname();
+    const localLimits = !isNonAdmin && port.readLocalConcurrencyLimits
+        ? (() => {
+            try { return port.readLocalConcurrencyLimits(); } catch { return null; }
+        })()
+        : null;
+
+    const allMachineIds = new Set<string>([
+        ...machines.map((m) => m.id),
+        ...Object.keys(capabilitiesByMachine),
+        ...(selfMachineId ? [selfMachineId] : []),
+    ]);
+    const machineInfoById = new Map(machines.map((m) => [m.id, m]));
+
+    // Map machine aliases -> machineId so directory entries (which carry machine hostname) match accurately.
+    const aliasToMachineId = new Map<string, string>();
+    for (const mId of allMachineIds) {
+        const info = machineInfoById.get(mId);
+        const cap = capabilitiesByMachine[mId];
+        const aliases = [
+            mId,
+            info?.name,
+            cap?.hostname,
+            mId === selfMachineId ? selfHost : undefined,
+        ];
+        for (const alias of aliases) {
+            if (alias && alias.trim()) {
+                aliasToMachineId.set(alias.trim().toLowerCase(), mId);
+            }
+        }
+    }
+
+    const accountCountByMachineId = new Map<string, number>();
+    const unmatchedMachineCounts = new Map<string, number>();
+    let selfSeenInDirectory = false;
+    for (const entry of visibleSessions) {
+        if (entry.sessionId === port.sessionId) selfSeenInDirectory = true;
+        const machineName = (entry.descriptor.machine || '').trim();
+        const matchedId = machineName ? aliasToMachineId.get(machineName.toLowerCase()) : undefined;
+        if (matchedId) {
+            accountCountByMachineId.set(matchedId, (accountCountByMachineId.get(matchedId) ?? 0) + 1);
+        } else {
+            const key = machineName || 'unknown';
+            unmatchedMachineCounts.set(key, (unmatchedMachineCounts.get(key) ?? 0) + 1);
+        }
+    }
+    if (!selfSeenInDirectory) {
+        if (selfMachineId) {
+            accountCountByMachineId.set(selfMachineId, (accountCountByMachineId.get(selfMachineId) ?? 0) + 1);
+        } else {
+            unmatchedMachineCounts.set(selfHost, (unmatchedMachineCounts.get(selfHost) ?? 0) + 1);
+        }
+    }
+
+    const perMachine: Record<string, MachineConcurrencyView> = {};
+    const activeByMachine: CurrentAccountConcurrencySummary['activeByMachine'] = {};
+    const hasServerPerMachineCounts = isNonAdmin
+        && machines.some((m) => typeof m.currentAccountActive === 'number' && Number.isFinite(m.currentAccountActive));
+
+    for (const mId of allMachineIds) {
+        const info = machineInfoById.get(mId);
+        const cap = capabilitiesByMachine[mId];
+        const machineLabel = isNonAdmin
+            ? (info?.name || '云端节点')
+            : (cap?.hostname ?? info?.name ?? (mId === selfMachineId ? selfHost : mId));
+        const dirActive = accountCountByMachineId.get(mId) ?? 0;
+        const serverActive = isNonAdmin && typeof info?.currentAccountActive === 'number' && Number.isFinite(info.currentAccountActive)
+            ? Math.max(0, Math.floor(info.currentAccountActive))
+            : undefined;
+        const currentAccountActive = serverActive !== undefined
+            ? (mId === selfMachineId ? Math.max(serverActive, dirActive, 1) : serverActive)
+            : dirActive;
+
+        let hostSnapshot: MachineConcurrencySnapshot | undefined = !isNonAdmin ? cap?.concurrency : undefined;
+        if (!hostSnapshot && !isNonAdmin && mId === selfMachineId && localLimits) {
+            hostSnapshot = buildMachineConcurrencySnapshot({
+                activeTotal: currentAccountActive,
+                activeOwner: currentAccountActive,
+                activeShared: 0,
+                maxOwner: localLimits.maxOwner,
+                maxSharedAccount: localLimits.maxSharedAccount,
+                maxMachineTotal: localLimits.maxMachineTotal,
+            });
+        }
+
+        if (hostSnapshot) {
+            const view: MachineConcurrencyView = {
+                ...hostSnapshot,
+                currentAccountActive,
+            };
+            perMachine[mId] = view;
+            if (currentAccountActive > 0) {
+                activeByMachine[machineLabel] = (activeByMachine[machineLabel] ?? 0) + currentAccountActive;
+            }
+        } else if (info?.concurrencyLimits) {
+            const accountLimit = info.concurrencyLimits.accountLimit;
+            const machineTotalLimit = isNonAdmin ? undefined : info.concurrencyLimits.machineTotalLimit;
+            const accountRemaining = accountLimit === 0 ? null : Math.max(0, accountLimit - currentAccountActive);
+            const unlimited = accountLimit === 0 && (machineTotalLimit === undefined || machineTotalLimit === 0);
+            perMachine[mId] = {
+                currentAccountActive,
+                accountLimit,
+                accountRemaining,
+                ...(machineTotalLimit !== undefined ? { machineTotalLimit } : {}),
+                unlimited,
+            };
+            if (currentAccountActive > 0) {
+                activeByMachine[machineLabel] = (activeByMachine[machineLabel] ?? 0) + currentAccountActive;
+            }
+        } else if (currentAccountActive > 0) {
+            activeByMachine[machineLabel] = (activeByMachine[machineLabel] ?? 0) + currentAccountActive;
+        }
+    }
+
+    const dirTotal = visibleSessions.length + (selfSeenInDirectory ? 0 : 1);
+    const summedPerMachineActive = Object.values(activeByMachine).reduce((sum, n) => sum + n, 0);
+    if (hasServerPerMachineCounts) {
+        const unaccounted = Math.max(0, dirTotal - summedPerMachineActive);
+        if (unaccounted > 0) {
+            activeByMachine['云端节点'] = (activeByMachine['云端节点'] ?? 0) + unaccounted;
+        }
+    } else {
+        for (const [name, count] of unmatchedMachineCounts.entries()) {
+            if (count > 0) {
+                const key = isNonAdmin ? '云端节点' : name;
+                activeByMachine[key] = (activeByMachine[key] ?? 0) + count;
+            }
+        }
+    }
+
+    let activeHubWorkers: CurrentAccountConcurrencySummary['activeHubWorkers'];
+    if (typeof port.hubWorkerSessionIds === 'function') {
+        try {
+            const boundIds = [...new Set(port.hubWorkerSessionIds().filter((id) => typeof id === 'string' && id.length > 0))];
+            const livePeerIds = new Set(visibleSessions.map((s) => s.sessionId));
+            const liveSessionIds = boundIds.filter((id) => livePeerIds.has(id));
+            activeHubWorkers = {
+                liveCount: liveSessionIds.length,
+                totalBound: boundIds.length,
+                liveSessionIds,
+            };
+        } catch {
+            activeHubWorkers = undefined;
+        }
+    }
+
+    const totalActiveSessions = hasServerPerMachineCounts
+        ? Math.max(dirTotal, summedPerMachineActive)
+        : dirTotal;
+    return {
+        perMachine,
+        currentAccountConcurrency: {
+            totalActiveSessions,
+            activeByMachine,
+            ...(activeHubWorkers ? { activeHubWorkers } : {}),
+        },
+    };
+}
+
+function buildCompactCliCapabilitiesByMachine(
+    capsMap: Record<string, MachineCapabilityEntry>,
+    concurrencyByMachine: Record<string, MachineConcurrencyView> = {},
+) {
+    const out: Record<string, {
+        hostname: string;
+        platform: string;
+        agentVersion: string;
+        cliAvailability: MachineCapabilityEntry['cliAvailability'];
+        claudeProvider: 'poe' | 'native';
+        cliAccounts?: MachineCapabilityEntry['cliAccounts'];
+        concurrency?: MachineConcurrencyView;
+        updatedAt: string;
+        modelsByCli: Partial<Record<'claude' | 'codex' | 'agy', {
+            source?: 'native' | 'poe';
+            stale?: boolean;
+            defaultModel: string | null;
+            modelIds: string[];
+            effortsByModel: Record<string, string[]>;
+        }>>;
+    }> = {};
+
+    for (const [mId, cap] of Object.entries(capsMap)) {
+        const modelsByCli: Partial<Record<'claude' | 'codex' | 'agy', {
+            source?: 'native' | 'poe';
+            stale?: boolean;
+            defaultModel: string | null;
+            modelIds: string[];
+            effortsByModel: Record<string, string[]>;
+        }>> = {};
+        for (const engine of ['claude', 'codex', 'agy'] as const) {
+            const cat = cap.modelCatalogs[engine];
+            if (!cat) continue;
+            const defaultModel = cat.models.find((m) => m.isDefault)?.id ?? cat.models[0]?.id ?? null;
+            const effortsByModel: Record<string, string[]> = {};
+            for (const m of cat.models) {
+                if (Array.isArray(m.efforts)) {
+                    effortsByModel[m.id] = m.efforts;
+                }
+            }
+            modelsByCli[engine] = {
+                ...(cat.source ? { source: cat.source } : {}),
+                ...(typeof cat.stale === 'boolean' ? { stale: cat.stale } : {}),
+                defaultModel,
+                modelIds: cat.models.map((m) => m.id),
+                effortsByModel,
+            };
+        }
+        const concurrency = concurrencyByMachine[mId];
+        out[mId] = {
+            hostname: cap.hostname,
+            platform: cap.platform,
+            agentVersion: cap.agentVersion,
+            cliAvailability: cap.cliAvailability,
+            claudeProvider: cap.claudeProvider,
+            ...(cap.cliAccounts ? { cliAccounts: cap.cliAccounts } : {}),
+            ...(concurrency ? { concurrency } : {}),
+            updatedAt: new Date(cap.updatedAt).toISOString(),
+            modelsByCli,
+        };
+    }
+    return out;
+}
+
+function summarizeQuotaWindow(win: AccountQuotaWindow | undefined) {
+    if (!win) return null;
+    return {
+        remaining: win.remaining ?? null,
+        resetsAt: typeof win.resetsAt === 'number' && Number.isFinite(win.resetsAt)
+            ? new Date(win.resetsAt).toISOString()
+            : null,
+        ...(win.pending ? { pending: true } : {}),
+    };
+}
+
+function buildConciseQuotaSummary(
+    quotaSource: QuotaSourceKind,
+    providerQuota: unknown,
+    poeBalance: unknown,
+) {
+    const providers = parseQuotaSnapshotProviders(providerQuota) ?? [];
+    const summarizedProviders = providers.map((p) => {
+        const windows = Array.isArray(p.windows) ? p.windows : [];
+        const fiveHour = summarizeQuotaWindow(windows.find((w) => w.id === 'five_hour'));
+        const sevenDay = summarizeQuotaWindow(windows.find((w) => w.id === 'seven_day'));
+        const fableWeek = summarizeQuotaWindow(windows.find((w) => w.id === 'fable_week'));
+        const groups = Array.isArray(p.groups) && p.groups.length > 0
+            ? p.groups.map((g) => ({
+                id: g.id,
+                fiveHour: summarizeQuotaWindow(g.windows?.find((w) => w.id === 'five_hour')),
+                sevenDay: summarizeQuotaWindow(g.windows?.find((w) => w.id === 'seven_day')),
+            }))
+            : undefined;
+        const usageCredits = p.usageCredits && typeof p.usageCredits === 'object'
+            ? {
+                balance: p.usageCredits.balance ?? null,
+                unlimited: Boolean(p.usageCredits.unlimited),
+                stale: Boolean(p.usageCredits.stale),
+            }
+            : undefined;
+        return {
+            engine: p.engine,
+            ...(p.poolId ? { poolId: p.poolId } : {}),
+            ...(p.accountLabel ? { accountLabel: p.accountLabel } : {}),
+            ...(p.machineNames?.length ? { machineNames: p.machineNames } : {}),
+            ...(p.status ? { status: p.status } : {}),
+            stale: Boolean(p.stale),
+            refreshFailed: Boolean(p.refreshFailed),
+            capturedAt: typeof p.capturedAt === 'number' && Number.isFinite(p.capturedAt)
+                ? new Date(p.capturedAt).toISOString()
+                : null,
+            fiveHour,
+            sevenDay,
+            ...(fableWeek ? { fableWeek } : {}),
+            ...(groups ? { groups } : {}),
+            ...(usageCredits ? { usageCredits } : {}),
+        };
+    });
+
+    const poeObj = poeBalance && typeof poeBalance === 'object' ? (poeBalance as Partial<PoeBalance>) : null;
+    const poeSummary = poeObj && (typeof poeObj.points === 'number' || (poeObj.status && poeObj.status !== 'unconfigured'))
+        ? {
+            points: typeof poeObj.points === 'number' ? poeObj.points : null,
+            ...(poeObj.status ? { status: poeObj.status } : {}),
+            ...(typeof poeObj.stale === 'boolean' ? { stale: poeObj.stale } : {}),
+        }
+        : null;
+
+    return {
+        source: quotaSource,
+        providers: summarizedProviders,
+        ...(poeSummary ? { poe: poeSummary } : {}),
+    };
+}
+
+export async function runGetQuotaStatus(
+    port: YulorToolPort,
+    args: { include_usage_hours?: number; force_refresh?: boolean },
+): Promise<YulorToolResponse> {
+    try {
+        const hours = args.include_usage_hours ?? 24;
+        const now = Date.now();
+        const isNonAdmin = Boolean(port.actorRole === 'member' || port.isSharedRuntime);
+
+        const [quotaResult, capabilitiesByMachine, directory, poeBalance, usage, fetchedMachines] = await Promise.all([
+            resolveMergedQuotaSnapshot(port, args.force_refresh === true, isNonAdmin),
+            resolveMachineCapabilities(port, isNonAdmin),
+            port.listDirectorySessions().catch(() => [] as DirectoryEntry[]),
+            isNonAdmin ? Promise.resolve(null) : port.readPoeBalance().catch(() => null),
+            port.queryUsage({
+                startTime: Math.floor((now - hours * 3600_000) / 1000),
+                endTime: Math.floor(now / 1000),
+                groupBy: hours <= 48 ? 'hour' : 'day',
+            }).catch((error) => ({ error: extractHttpError(error, 'usage query failed') })),
+            port.fetchMachines().catch(() => [] as YulorMachineSummary[]),
+        ]);
+
+        const concurrency = buildAccountAndMachineConcurrency({
+            port,
+            isNonAdmin,
+            visibleSessions: directory,
+            capabilitiesByMachine,
+            machines: isNonAdmin ? fetchedMachines : undefined,
+        });
+
+        const quotaHeadroomByMachine: Record<string, {
+            id: string;
+            active: boolean;
+            allowedEngines?: string[];
+            egressStatus?: Record<string, string>;
+            quotaHeadroom: Record<string, { status: YulorEngineQuotaHeadroom['status'] } | YulorEngineQuotaHeadroom>;
+            hardwareHeadroom?: { status: YulorHardwareHeadroom['status'] } | YulorHardwareHeadroom;
+        }> = {};
+        const hardwareByMachine: Record<string, YulorAdminHardware | { status: YulorHardwareHeadroom['status'] }> = {};
+        fetchedMachines.forEach((m, index) => {
+            const cap = capabilitiesByMachine[m.id];
+            const label = isNonAdmin ? (m.name || `云端节点 ${index + 1}`) : (m.name || cap?.hostname || m.id);
+            if (isNonAdmin) {
+                const sanitizedQuota = sanitizeQuotaHeadroomForMember(m.quotaHeadroom);
+                const sanitizedHw = sanitizeHardwareHeadroomForMember(m.hardwareHeadroom);
+                if (sanitizedQuota) {
+                    quotaHeadroomByMachine[label] = {
+                        id: m.id,
+                        active: m.active,
+                        ...(Array.isArray(m.allowedEngines) ? { allowedEngines: m.allowedEngines } : {}),
+                        quotaHeadroom: sanitizedQuota,
+                        ...(sanitizedHw ? { hardwareHeadroom: sanitizedHw } : {}),
+                    };
+                }
+                if (sanitizedHw) {
+                    hardwareByMachine[label] = sanitizedHw;
+                }
+            } else if (m.hardware) {
+                hardwareByMachine[label] = m.hardware;
+            }
+        });
+        const hasSharedHeadroom = Object.keys(quotaHeadroomByMachine).length > 0;
+        const hasHardwareSummary = Object.keys(hardwareByMachine).length > 0;
+        const rawAccountModelPolicy = isNonAdmin ? (port.readAccountModelPolicy?.() ?? null) : null;
+        const workerDispatchCapabilities = isNonAdmin ? buildMemberDispatchCapabilities(rawAccountModelPolicy) : null;
+
+        return {
+            isError: false,
+            text: compactJson({
+                capturedAt: new Date(now).toISOString(),
+                quotaSource: isNonAdmin && hasSharedHeadroom ? 'managed-nodes' : quotaResult.quotaSource,
+                providerQuota: quotaResult.providerQuota,
+                ...(hasSharedHeadroom ? { quotaHeadroomByMachine } : {}),
+                ...(hasHardwareSummary ? { hardwareByMachine } : {}),
+                ...(workerDispatchCapabilities ? { workerDispatchCapabilities } : {}),
+                poeBalance,
+                currentAccountConcurrency: concurrency.currentAccountConcurrency,
+                ...(!isNonAdmin ? { cliCapabilitiesByMachine: buildCompactCliCapabilitiesByMachine(capabilitiesByMachine, concurrency.perMachine) } : {}),
+                usageSummary: { hours, data: usage },
+            }),
+        };
+    } catch (error) {
+        return { isError: true, text: `get_quota_status failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runListMachines(
+    port: YulorToolPort,
+    args: { include_offline?: boolean },
+): Promise<YulorToolResponse> {
+    try {
+        const includeOffline = args.include_offline !== false;
+        const isNonAdmin = Boolean(port.actorRole === 'member' || port.isSharedRuntime);
+        const [machines, directory, capabilitiesByMachine, quotaResult, poeBalance] = await Promise.all([
+            port.fetchMachines(),
+            port.listDirectorySessions(),
+            resolveMachineCapabilities(port, isNonAdmin),
+            resolveMergedQuotaSnapshot(port, false, isNonAdmin),
+            isNonAdmin ? Promise.resolve(null) : port.readPoeBalance().catch(() => null),
+        ]);
+
+        const concurrency = buildAccountAndMachineConcurrency({
+            port,
+            isNonAdmin,
+            visibleSessions: directory,
+            capabilitiesByMachine,
+            machines,
+        });
+        const selfMachineId = port.machineId();
+        const selfHost = os.hostname();
+        const filtered = includeOffline ? machines : machines.filter(m => m.active);
+        const machineLabelById = new Map<string, string>();
+        filtered.forEach((m, index) => {
+            machineLabelById.set(m.id, isNonAdmin ? (m.name || `云端节点 ${index + 1}`) : (m.name || m.id));
+        });
+        const sessionsByMachine = new Map<string, Array<{ sessionId: string; engine: string; title: string; path?: string }>>();
+        for (const entry of directory) {
+            const rawMachine = entry.descriptor.machine || 'unknown';
+            const key = isNonAdmin
+                ? (machineLabelById.get(rawMachine) ?? (rawMachine === selfHost && selfMachineId ? machineLabelById.get(selfMachineId) : undefined) ?? '云端节点')
+                : rawMachine;
+            const list = sessionsByMachine.get(key) ?? [];
+            list.push({
+                sessionId: entry.sessionId,
+                engine: entry.descriptor.engine,
+                title: entry.descriptor.title,
+                ...(!isNonAdmin && entry.descriptor.path ? { path: entry.descriptor.path } : {}),
+            });
+            sessionsByMachine.set(key, list);
+        }
+
+        const rawAccountModelPolicy = port.readAccountModelPolicy?.() ?? null;
+        const workerDispatchCapabilities = isNonAdmin ? buildMemberDispatchCapabilities(rawAccountModelPolicy) : null;
+        const adminQuotaSummary = buildConciseQuotaSummary(quotaResult.quotaSource, quotaResult.providerQuota, poeBalance);
+        const sharedQuotaHeadroomByMachine: Record<string, Record<string, { status: YulorEngineQuotaHeadroom['status'] }>> = {};
+        if (isNonAdmin) {
+            filtered.forEach((m, index) => {
+                const sanitized = sanitizeQuotaHeadroomForMember(m.quotaHeadroom);
+                if (sanitized) {
+                    sharedQuotaHeadroomByMachine[m.name || `云端节点 ${index + 1}`] = sanitized;
+                }
+            });
+        }
+        const effectiveQuotaSummary = isNonAdmin && Object.keys(sharedQuotaHeadroomByMachine).length > 0
+            ? { source: 'managed-nodes', byMachine: sharedQuotaHeadroomByMachine }
+            : adminQuotaSummary;
+        const selfOpaqueName = (selfMachineId && machineLabelById.get(selfMachineId)) || '云端节点';
+
+        return {
+            isError: false,
+            text: compactJson({
+                currentMachine: isNonAdmin
+                    ? { id: selfMachineId, name: selfOpaqueName }
+                    : { id: selfMachineId, hostname: selfHost },
+                machines: filtered.map((m, index) => {
+                    const cap = capabilitiesByMachine[m.id];
+                    const machineConcurrency = concurrency.perMachine[m.id];
+                    const hostname = isNonAdmin ? undefined : (cap?.hostname ?? (m.id === selfMachineId ? selfHost : undefined));
+                    const platform = isNonAdmin ? undefined : (m.platform ?? cap?.platform);
+                    const agentVersion = isNonAdmin ? undefined : (m.agentVersion ?? cap?.agentVersion);
+                    const rawCliAvailability = m.cliAvailability ?? cap?.cliAvailability;
+                    const mergedCliAvailability = isNonAdmin
+                        ? foldEgressIntoCliAvailability(rawCliAvailability, m.egressStatus)
+                        : rawCliAvailability;
+                    const mergedModelCatalogs = m.modelCatalogs ?? cap?.modelCatalogs;
+                    const memberName = isNonAdmin ? (m.name || `云端节点 ${index + 1}`) : m.name;
+                    const memberConcurrencyLimits = m.concurrencyLimits
+                        ? (isNonAdmin ? { accountLimit: m.concurrencyLimits.accountLimit } : m.concurrencyLimits)
+                        : undefined;
+                    const memberQuotaHeadroom = isNonAdmin
+                        ? sanitizeQuotaHeadroomForMember(m.quotaHeadroom)
+                        : (m.quotaHeadroom && Object.keys(m.quotaHeadroom).length > 0 ? m.quotaHeadroom : undefined);
+                    const memberHardwareHeadroom = isNonAdmin
+                        ? sanitizeHardwareHeadroomForMember(m.hardwareHeadroom)
+                        : undefined;
+                    return {
+                        id: m.id,
+                        ...(memberName ? { name: memberName } : {}),
+                        ...(hostname ? { hostname } : {}),
+                        ...(platform ? { platform } : {}),
+                        isCurrentMachine: m.id === selfMachineId,
+                        active: m.active,
+                        lastActiveAt: m.activeAt ? new Date(m.activeAt).toISOString() : null,
+                        ...(typeof m.canExecute === 'boolean' ? { canExecute: m.canExecute } : {}),
+                        ...(Array.isArray(m.allowedEngines) ? { allowedEngines: m.allowedEngines } : {}),
+                        ...(agentVersion ? { agentVersion } : {}),
+                        ...(memberConcurrencyLimits ? { concurrencyLimits: memberConcurrencyLimits } : {}),
+                        ...(machineConcurrency ? { concurrency: machineConcurrency } : {}),
+                        ...(!isNonAdmin && m.egressStatus ? { egressStatus: m.egressStatus } : {}),
+                        ...(memberQuotaHeadroom ? { quotaHeadroom: memberQuotaHeadroom } : {}),
+                        ...(!isNonAdmin && m.hardware ? { hardware: m.hardware } : {}),
+                        ...(memberHardwareHeadroom ? { hardwareHeadroom: memberHardwareHeadroom } : {}),
+                        ...(mergedCliAvailability ? { cliAvailability: mergedCliAvailability } : {}),
+                        ...(!isNonAdmin && cap?.cliAccounts ? { cliAccounts: cap.cliAccounts } : {}),
+                        ...(!isNonAdmin && cap?.claudeProvider ? { claudeProvider: cap.claudeProvider } : {}),
+                        ...(mergedModelCatalogs ? { modelCatalogs: mergedModelCatalogs } : {}),
+                        ...(!isNonAdmin && cap ? { capabilitiesUpdatedAt: new Date(cap.updatedAt).toISOString() } : {}),
+                    };
+                }),
+                ...(!isNonAdmin && rawAccountModelPolicy ? { accountModelPolicy: rawAccountModelPolicy } : {}),
+                ...(workerDispatchCapabilities ? { workerDispatchCapabilities } : {}),
+                currentAccountConcurrency: concurrency.currentAccountConcurrency,
+                quotaSummary: effectiveQuotaSummary,
+                liveSessionsByMachineName: Object.fromEntries(sessionsByMachine.entries()),
+            }),
+        };
+    } catch (error) {
+        return { isError: true, text: `list_machines failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runSendNotification(
+    port: YulorToolPort,
+    args: { title: string; body: string; kind?: 'done' | 'permission' | 'question'; session_id?: string },
+): Promise<YulorToolResponse> {
+    try {
+        const targetSessionId = args.session_id?.trim() || port.sessionId;
+        const result = await port.sendPushEvent(targetSessionId, {
+            kind: args.kind ?? 'done',
+            title: args.title.trim(),
+            body: args.body.trim(),
+            data: { source: 'agent-mcp', sessionId: targetSessionId },
+        });
+        return { isError: false, text: compactJson({ sessionId: targetSessionId, delivery: result }) };
+    } catch (error) {
+        return { isError: true, text: `send_notification failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runGetWorkspaceRecap(
+    port: YulorToolPort,
+    args: { hours?: number },
+): Promise<YulorToolResponse> {
+    try {
+        const hours = args.hours ?? 24;
+        const now = Date.now();
+        const [sessions, usage, routinesData] = await Promise.all([
+            port.listDirectorySessions({ includeInactive: true }),
+            port.queryUsage({
+                startTime: Math.floor((now - hours * 3600_000) / 1000),
+                endTime: Math.floor(now / 1000),
+                groupBy: hours <= 48 ? 'hour' : 'day',
+            }).catch((error) => ({ error: extractHttpError(error, 'usage query failed') })),
+            readRoutinesFromKv(port.kv).catch(() => ({ routines: [] as ScheduledRoutine[], version: -1 })),
+        ]);
+
+        const isNonAdmin = port.actorRole === 'member' || port.isSharedRuntime;
+        const visibleSessions = sessions.filter((entry) => entry.descriptor?.isolated !== true || entry.sessionId === port.sessionId);
+        const directory = visibleSessions.filter((entry) => entry.active !== false);
+        const windowStart = now - hours * 3600_000;
+        const inactive = visibleSessions.filter((entry) => entry.active === false && !(Date.parse(entry.updatedAt) < windowStart));
+        const describeSession = (e: DirectoryEntry) => ({
+            sessionId: e.sessionId,
+            machine: e.descriptor.machine,
+            engine: e.descriptor.engine,
+            title: e.descriptor.title,
+            path: e.descriptor.path ?? null,
+            active: e.active !== false,
+            updatedAt: e.updatedAt,
+        });
+        const persistedCount = isNonAdmin ? directory.length : Object.keys(readPersistedSessions()).length;
+
+        return {
+            isError: false,
+            text: compactJson({
+                generatedAt: new Date(now).toISOString(),
+                windowHours: hours,
+                currentSession: { id: port.sessionId, title: port.sessionTitle() },
+                activeSessions: directory.map(describeSession),
+                inactiveSessions: inactive.map(describeSession),
+                localPersistedSessionCount: persistedCount,
+                routines: routinesData.routines.map(r => ({
+                    id: r.id,
+                    title: r.title,
+                    sessionId: r.sessionId,
+                    enabled: r.enabled,
+                    scheduleKind: r.scheduleKind,
+                    timeOfDay: r.timeOfDay ?? null,
+                    intervalMinutes: r.intervalMinutes ?? null,
+                    lastRunAt: r.lastRunAt ? new Date(r.lastRunAt).toISOString() : null,
+                    lastStatus: r.lastStatus ?? null,
+                    lastError: r.lastError ?? null,
+                })),
+                usage,
+            }),
+        };
+    } catch (error) {
+        return { isError: true, text: `get_workspace_recap failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runListPublishedFiles(
+    port: YulorToolPort,
+    args: { limit?: number },
+): Promise<YulorToolResponse> {
+    try {
+        const limit = Math.max(1, Math.min(100, args.limit ?? 20));
+        const raw = (await port.listFiles(limit)) as { files?: Array<Record<string, any>> } | Array<Record<string, any>>;
+        const list = Array.isArray(raw) ? raw : Array.isArray(raw?.files) ? raw.files : [];
+        const items = list.slice(0, limit).map(file => ({
+            id: file.id,
+            state: file.state,
+            size: typeof file.size === 'string' ? Number(file.size) : file.size,
+            createdAt: file.createdAt,
+            updatedAt: file.updatedAt,
+            url: file.id ? `${port.webappUrl}/saved-files/${encodeURIComponent(String(file.id))}` : null,
+        }));
+        return {
+            isError: false,
+            text: compactJson({
+                count: items.length,
+                files: items,
+                note: 'Saved file manifests are end-to-end encrypted; open the signed-in Yulor link to view filenames or download.',
+            }),
+        };
+    } catch (error) {
+        return { isError: true, text: `list_published_files failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runManageRoutines(
+    port: YulorToolPort,
+    args: {
+        action: 'list' | 'upsert' | 'toggle' | 'delete' | 'run_now';
+        id?: string;
+        title?: string;
+        session_id?: string;
+        prompt?: string;
+        schedule_kind?: 'interval' | 'daily' | 'weekdays' | 'cron';
+        interval_minutes?: number;
+        time_of_day?: string;
+        cron_expression?: string;
+        timezone?: string;
+        max_runs?: number | null;
+        enabled?: boolean;
+    },
+): Promise<YulorToolResponse> {
+    try {
+        if (args.action === 'list') {
+            const { routines, version } = await readRoutinesFromKv(port.kv);
+            return { isError: false, text: compactJson({ version, count: routines.length, routines }) };
+        }
+
+        if (args.action === 'upsert') {
+            const trimmedCron = args.cron_expression?.trim();
+            const trimmedTz = args.timezone?.trim();
+            if (trimmedCron !== undefined && trimmedCron !== '' && !parseCronExpression(trimmedCron)) {
+                return {
+                    isError: true,
+                    text: `Invalid 5-field cron_expression "${trimmedCron}". Expected "min hour dom month dow" (e.g. "0 8 * * 1-5").`,
+                };
+            }
+            if (trimmedTz !== undefined && trimmedTz !== '' && !isValidTimeZone(trimmedTz)) {
+                return {
+                    isError: true,
+                    text: `Invalid IANA timezone "${trimmedTz}". Use e.g. "UTC" or "Asia/Shanghai".`,
+                };
+            }
+            const now = Date.now();
+            const out = await mutateRoutinesWithCas(port.kv, (current) => {
+                const existing = args.id ? current.find(r => r.id === args.id) : undefined;
+                if (existing) {
+                    const nextKind = args.schedule_kind
+                        ?? (trimmedCron ? 'cron' : existing.scheduleKind);
+                    const nextCron = trimmedCron !== undefined
+                        ? (trimmedCron || undefined)
+                        : existing.cronExpression;
+                    if (nextKind === 'cron' && !parseCronExpression(nextCron)) {
+                        throw new Error('Cron routine requires a valid 5-field cron_expression.');
+                    }
+                    const nextTz = trimmedTz !== undefined
+                        ? (trimmedTz || undefined)
+                        : existing.timezone;
+                    const nextMaxRuns = args.max_runs !== undefined ? args.max_runs : existing.maxRuns;
+                    const nextEnabled = args.enabled ?? existing.enabled;
+                    const currentRuns = existing.runCount ?? 0;
+                    const resetRuns = nextEnabled
+                        && typeof nextMaxRuns === 'number'
+                        && nextMaxRuns > 0
+                        && currentRuns >= nextMaxRuns;
+                    const updated: ScheduledRoutine = {
+                        ...existing,
+                        title: args.title?.trim() || existing.title,
+                        sessionId: args.session_id?.trim() || existing.sessionId,
+                        prompt: args.prompt?.trim() || existing.prompt,
+                        scheduleKind: nextKind,
+                        intervalMinutes: args.interval_minutes ?? existing.intervalMinutes,
+                        timeOfDay: args.time_of_day ?? existing.timeOfDay,
+                        cronExpression: nextCron,
+                        timezone: nextTz,
+                        maxRuns: nextMaxRuns,
+                        runCount: resetRuns ? 0 : existing.runCount,
+                        enabled: nextEnabled,
+                    };
+                    return {
+                        next: current.map(r => (r.id === existing.id ? updated : r)),
+                        result: { mode: 'updated', routine: updated },
+                    };
+                }
+                if (!args.title?.trim() || !args.prompt?.trim()) {
+                    throw new Error('Creating a routine requires both title and prompt.');
+                }
+                if (current.length >= 50) {
+                    throw new Error('Maximum of 50 routines reached; delete an unused routine first.');
+                }
+                const nextKind = args.schedule_kind ?? (trimmedCron ? 'cron' : 'daily');
+                if (nextKind === 'cron' && !parseCronExpression(trimmedCron)) {
+                    throw new Error('Creating a cron routine requires a valid 5-field cron_expression.');
+                }
+                const created: ScheduledRoutine = {
+                    id: args.id?.trim() || `rt_${now}_${Math.random().toString(36).slice(2, 7)}`,
+                    title: args.title.trim(),
+                    sessionId: args.session_id?.trim() || port.sessionId,
+                    prompt: args.prompt.trim(),
+                    scheduleKind: nextKind,
+                    intervalMinutes: args.interval_minutes ?? 60,
+                    timeOfDay: args.time_of_day ?? '09:00',
+                    cronExpression: nextKind === 'cron' ? trimmedCron : undefined,
+                    timezone: trimmedTz || undefined,
+                    maxRuns: args.max_runs ?? null,
+                    runCount: 0,
+                    createdAt: now,
+                    enabled: args.enabled ?? true,
+                    lastRunAt: null,
+                    lastBucket: null,
+                    lastStatus: null,
+                    lastError: null,
+                };
+                return { next: [created, ...current], result: { mode: 'created', routine: created } };
+            });
+            return { isError: false, text: compactJson({ version: out.version, ...out.result }) };
+        }
+
+        if (args.action === 'toggle') {
+            if (!args.id) return { isError: true, text: 'toggle requires id.' };
+            const out = await mutateRoutinesWithCas(port.kv, (current) => {
+                const existing = current.find(r => r.id === args.id);
+                if (!existing) throw new Error(`Routine "${args.id}" not found.`);
+                const nextEnabled = args.enabled ?? !existing.enabled;
+                const resetRuns = nextEnabled
+                    && typeof existing.maxRuns === 'number'
+                    && existing.maxRuns > 0
+                    && (existing.runCount ?? 0) >= existing.maxRuns;
+                const updated: ScheduledRoutine = {
+                    ...existing,
+                    enabled: nextEnabled,
+                    runCount: resetRuns ? 0 : existing.runCount,
+                };
+                return {
+                    next: current.map(r => (r.id === existing.id ? updated : r)),
+                    result: updated,
+                };
+            });
+            return { isError: false, text: compactJson({ version: out.version, routine: out.result }) };
+        }
+
+        if (args.action === 'delete') {
+            if (!args.id) return { isError: true, text: 'delete requires id.' };
+            const out = await mutateRoutinesWithCas(port.kv, (current) => {
+                const exists = current.some(r => r.id === args.id);
+                if (!exists) throw new Error(`Routine "${args.id}" not found.`);
+                return {
+                    next: current.filter(r => r.id !== args.id),
+                    result: { deletedId: args.id },
+                };
+            });
+            return { isError: false, text: compactJson({ version: out.version, ...out.result }) };
+        }
+
+        if (args.action === 'run_now') {
+            if (!args.id) return { isError: true, text: 'run_now requires id.' };
+            const { routines } = await readRoutinesFromKv(port.kv);
+            const target = routines.find(r => r.id === args.id);
+            if (!target) return { isError: true, text: `Routine "${args.id}" not found.` };
+            const dispatch = await port.dispatchRoutinePrompt(target);
+            const now = Date.now();
+            await mutateRoutinesWithCas(port.kv, (current) => ({
+                next: current.map(r => (r.id === target.id ? {
+                    ...r,
+                    lastRunAt: now,
+                    lastStatus: dispatch.delivered ? 'ok' : 'error',
+                    lastError: dispatch.delivered ? null : (dispatch.error ?? 'Dispatch failed').slice(0, 300),
+                } : r)),
+                result: null,
+            })).catch(() => {});
+            return {
+                isError: !dispatch.delivered,
+                text: compactJson({ routineId: target.id, sessionId: target.sessionId, ...dispatch }),
+            };
+        }
+
+        return { isError: true, text: `Unsupported action: ${args.action}` };
+    } catch (error) {
+        return { isError: true, text: `manage_routines failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runGetReflectRecap(
+    port: YulorToolPort,
+    args: { range_days?: '7' | '30' | 'all' },
+): Promise<YulorToolResponse> {
+    try {
+        const range = args.range_days ?? '7';
+        const cutoffMs = range === 'all' ? 0 : Date.now() - Number(range) * 86_400_000;
+        const [rawEntries, machines] = await Promise.all([
+            port.listDirectorySessions({ includeInactive: true }).catch(() => [] as DirectoryEntry[]),
+            port.fetchMachines().catch(() => []),
+        ]);
+        const isNonAdmin = port.actorRole === 'member' || port.isSharedRuntime;
+        const persisted = isNonAdmin ? {} : readPersistedSessions();
+        const items = rawEntries
+            .filter((entry) => entry.descriptor?.isolated !== true || entry.sessionId === port.sessionId)
+            .map((entry) => {
+                const local = persisted && typeof persisted === 'object' ? (persisted as Record<string, any>)[entry.sessionId] : undefined;
+                const parsedEntryTime = entry.updatedAt ? Date.parse(entry.updatedAt) : NaN;
+                const fallbackLocalTime = typeof local?.updatedAt === 'number' ? local.updatedAt : Date.now();
+                const safeUpdated = Number.isFinite(parsedEntryTime) ? parsedEntryTime : fallbackLocalTime;
+                return {
+                    sessionId: entry.sessionId,
+                    title: entry.descriptor?.title || entry.sessionId,
+                    machine: entry.descriptor?.machine ?? null,
+                    engine: entry.descriptor?.engine ?? null,
+                    active: entry.active !== false,
+                    updatedAt: safeUpdated,
+                };
+            })
+            .filter((item) => item.updatedAt >= cutoffMs)
+            .sort((a, b) => b.updatedAt - a.updatedAt);
+
+        const activeSessions = items.filter((item) => item.active).length;
+        const markdownLines = [
+            `# 工作复盘摘要 (${range === 'all' ? '全部' : `近 ${range} 天`})`,
+            `- 活跃设备：${machines.filter((m) => m.active).length} / ${machines.length}`,
+            `- 纳入会话：${items.length}（活跃 ${activeSessions}，已结束 ${items.length - activeSessions}）`,
+            '',
+            ...items.slice(0, 40).map((s) => `- **${s.title}** (\`${s.sessionId}\`${s.engine ? ` · ${s.engine}` : ''}${s.active ? '' : ' · 已结束'})`),
+        ];
+
+        return {
+            isError: false,
+            text: compactJson({
+                rangeDays: range,
+                totalSessions: items.length,
+                activeSessions,
+                onlineMachines: machines.filter((m) => m.active).length,
+                sessions: items.slice(0, 40),
+                markdown: markdownLines.join('\n'),
+            }),
+        };
+    } catch (error) {
+        return { isError: true, text: `get_reflect_recap failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runSearchSessions(
+    port: YulorToolPort,
+    args: { query?: string; machine_id?: string; limit?: number; include_inactive?: boolean },
+): Promise<YulorToolResponse> {
+    try {
+        const q = (args.query ?? '').trim().toLowerCase();
+        const limit = Math.min(100, Math.max(1, args.limit ?? 25));
+        const rawEntries = await port.listDirectorySessions({ includeInactive: args.include_inactive !== false });
+        const matched = rawEntries
+            .filter((entry) => {
+                if (entry.descriptor?.isolated === true && entry.sessionId !== port.sessionId) return false;
+                if (args.machine_id && entry.descriptor?.machine !== args.machine_id) return false;
+                if (!q) return true;
+                const haystack = [
+                    entry.sessionId,
+                    entry.descriptor?.title ?? '',
+                    entry.descriptor?.machine ?? '',
+                    entry.descriptor?.engine ?? '',
+                    entry.descriptor?.path ?? '',
+                ].join(' ').toLowerCase();
+                return haystack.includes(q);
+            })
+            .slice(0, limit)
+            .map((entry) => ({
+                sessionId: entry.sessionId,
+                title: entry.descriptor?.title ?? entry.sessionId,
+                machine: entry.descriptor?.machine ?? null,
+                engine: entry.descriptor?.engine ?? null,
+                active: entry.active !== false,
+                updatedAt: entry.updatedAt,
+                isCurrent: entry.sessionId === port.sessionId,
+            }));
+
+        return {
+            isError: false,
+            text: compactJson({
+                query: args.query ?? null,
+                totalMatched: matched.length,
+                sessions: matched,
+            }),
+        };
+    } catch (error) {
+        return { isError: true, text: `search_sessions failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runListMarketplace(
+    port: YulorToolPort,
+    args: { kind?: 'mcp' | 'skill' | 'workflow' | 'context'; query?: string; only_enabled?: boolean },
+): Promise<YulorToolResponse> {
+    try {
+        const data = await port.marketplaceRequest('GET', '/v1/lmc/marketplace') as {
+            revision?: number;
+            isAdmin?: boolean;
+            items?: Array<Record<string, any>>;
+            managedSecrets?: Array<Record<string, any>>;
+            summary?: Record<string, unknown>;
+        };
+        const q = (args.query ?? '').trim().toLowerCase();
+        const items = (Array.isArray(data?.items) ? data.items : []).filter((item) => {
+            if (args.kind && item.kind !== args.kind) return false;
+            if (args.only_enabled && !item.enabled) return false;
+            if (!q) return true;
+            const hay = [
+                item.id,
+                item.name,
+                item.nameEn,
+                item.description,
+                item.mcp?.serverName,
+                item.skill?.slug,
+                item.workflow?.slashCommand,
+                item.context?.slug,
+            ].filter(Boolean).join(' ').toLowerCase();
+            return hay.includes(q);
+        });
+        return {
+            isError: false,
+            text: compactJson({
+                revision: data?.revision ?? 0,
+                isAdmin: Boolean(data?.isAdmin),
+                summary: data?.summary ?? null,
+                managedSecretSlots: (data?.managedSecrets ?? []).map((s) => ({
+                    key: s.key,
+                    secretType: s.secretType ?? 'api_key',
+                    description: s.description,
+                    metadata: s.metadata ?? {},
+                    configuredFields: s.configuredFields ?? [],
+                    injectAsEnv: Boolean(s.injectAsEnv),
+                    configured: true,
+                })),
+                count: items.length,
+                items: items.map((item) => ({
+                    id: item.id,
+                    kind: item.kind,
+                    scope: item.scope,
+                    name: item.name,
+                    nameEn: item.nameEn,
+                    description: item.description,
+                    category: item.category,
+                    enabled: item.enabled,
+                    locked: item.locked,
+                    lockReason: item.lockReason,
+                    managedByAdmin: item.managedByAdmin,
+                    configured: item.configured,
+                    missingRequiredFields: item.missingRequiredFields,
+                    serverName: item.mcp?.serverName,
+                    transport: item.mcp?.transport,
+                    skillSlug: item.skill?.slug,
+                    slashCommand: item.workflow?.slashCommand,
+                    contextSlug: item.context?.slug,
+                    ...(typeof item.estimatedTokens === 'number' ? { estimatedTokens: item.estimatedTokens } : {}),
+                })),
+            }),
+        };
+    } catch (error) {
+        return { isError: true, text: `list_marketplace failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runManageExtensions(
+    port: YulorToolPort,
+    args: {
+        action:
+            | 'enable'
+            | 'disable'
+            | 'configure'
+            | 'probe'
+            | 'create_custom'
+            | 'update_custom'
+            | 'delete_custom'
+            | 'list_versions'
+            | 'rollback'
+            | 'oauth_status'
+            | 'oauth_start'
+            | 'oauth_disconnect';
+        item_id?: string;
+        config?: Record<string, string>;
+        secrets?: Record<string, string>;
+        payload?: Record<string, unknown>;
+        version?: number;
+        change_note?: string;
+        source?: 'custom' | 'community';
+    },
+): Promise<YulorToolResponse> {
+    try {
+        switch (args.action) {
+            case 'probe': {
+                if (!args.item_id) return { isError: true, text: 'probe requires item_id.' };
+                const res = await port.marketplaceRequest(
+                    'POST',
+                    `/v1/lmc/marketplace/items/${encodeURIComponent(args.item_id)}/probe`,
+                    {},
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'enable':
+            case 'disable':
+            case 'configure': {
+                if (!args.item_id) return { isError: true, text: `${args.action} requires item_id.` };
+                const body: Record<string, unknown> = {};
+                if (args.action === 'enable') body.enabled = true;
+                if (args.action === 'disable') body.enabled = false;
+                if (args.config) body.config = args.config;
+                if (args.secrets) body.secrets = args.secrets;
+                const res = await port.marketplaceRequest(
+                    'PUT',
+                    `/v1/lmc/marketplace/items/${encodeURIComponent(args.item_id)}/subscription`,
+                    body,
+                );
+                return {
+                    isError: false,
+                    text: compactJson({
+                        ...(res as Record<string, unknown>),
+                        note: 'Config updated. Use "··· → 刷新会话配置" (Refresh session configuration) to apply without starting a new session.',
+                    }),
+                };
+            }
+            case 'create_custom': {
+                if (!args.payload) return { isError: true, text: 'create_custom requires payload.' };
+                const payload = { ...args.payload };
+                // Pinned contexts inject into every future session prompt; keep newly created
+                // contexts disabled by default unless caller explicitly sets `enabled: true` after user confirmation.
+                if (payload.kind === 'context' && typeof payload.enabled !== 'boolean') {
+                    payload.enabled = false;
+                }
+                const res = await port.marketplaceRequest('POST', '/v1/lmc/marketplace/custom', payload);
+                return {
+                    isError: false,
+                    text: compactJson({
+                        ...(res as Record<string, unknown>),
+                        note: 'Config updated. Use "··· → 刷新会话配置" (Refresh session configuration) to apply without starting a new session.',
+                    }),
+                };
+            }
+            case 'update_custom': {
+                if (!args.item_id || !args.payload) return { isError: true, text: 'update_custom requires item_id and payload.' };
+                const body: Record<string, unknown> = { ...args.payload };
+                if (typeof args.change_note === 'string' && args.change_note.trim() && body.changeNote === undefined) {
+                    body.changeNote = args.change_note.trim();
+                }
+                const res = await port.marketplaceRequest(
+                    'PATCH',
+                    `/v1/lmc/marketplace/custom/${encodeURIComponent(args.item_id)}`,
+                    body,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'delete_custom': {
+                if (!args.item_id) return { isError: true, text: 'delete_custom requires item_id.' };
+                const res = await port.marketplaceRequest(
+                    'DELETE',
+                    `/v1/lmc/marketplace/custom/${encodeURIComponent(args.item_id)}`,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'list_versions': {
+                if (!args.item_id) return { isError: true, text: 'list_versions requires item_id.' };
+                const idEnc = encodeURIComponent(args.item_id);
+                if (args.source === 'community') {
+                    const res = await port.marketplaceRequest('GET', `/v1/lmc/marketplace/community/${idEnc}/versions`);
+                    return { isError: false, text: compactJson(res) };
+                }
+                try {
+                    const res = await port.marketplaceRequest('GET', `/v1/lmc/marketplace/custom/${idEnc}/versions`);
+                    return { isError: false, text: compactJson(res) };
+                } catch (err) {
+                    if (axios.isAxiosError(err) && err.response?.status === 404 && args.source !== 'custom') {
+                        const res = await port.marketplaceRequest('GET', `/v1/lmc/marketplace/community/${idEnc}/versions`);
+                        return { isError: false, text: compactJson(res) };
+                    }
+                    throw err;
+                }
+            }
+            case 'rollback': {
+                if (!args.item_id || typeof args.version !== 'number') {
+                    return { isError: true, text: 'rollback requires item_id and numeric version.' };
+                }
+                const body: Record<string, unknown> = { targetVersion: args.version };
+                if (typeof args.change_note === 'string' && args.change_note.trim()) {
+                    body.changeNote = args.change_note.trim();
+                }
+                const res = await port.marketplaceRequest(
+                    'POST',
+                    `/v1/lmc/marketplace/custom/${encodeURIComponent(args.item_id)}/rollback`,
+                    body,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'oauth_status': {
+                if (!args.item_id) return { isError: true, text: 'oauth_status requires item_id.' };
+                const res = await port.marketplaceRequest(
+                    'GET',
+                    `/v1/lmc/marketplace/items/${encodeURIComponent(args.item_id)}/oauth/status`,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'oauth_start': {
+                if (!args.item_id) return { isError: true, text: 'oauth_start requires item_id.' };
+                const body = args.payload && typeof args.payload === 'object' ? args.payload : {};
+                const res = await port.marketplaceRequest(
+                    'POST',
+                    `/v1/lmc/marketplace/items/${encodeURIComponent(args.item_id)}/oauth/start`,
+                    body,
+                );
+                return {
+                    isError: false,
+                    text: compactJson({
+                        ...(res as Record<string, unknown>),
+                        note: 'Open authorizeUrl in the user\'s browser to complete OAuth 2.0 consent; once authorized, tokens are stored encrypted server-side and refreshed automatically.',
+                    }),
+                };
+            }
+            case 'oauth_disconnect': {
+                if (!args.item_id) return { isError: true, text: 'oauth_disconnect requires item_id.' };
+                const res = await port.marketplaceRequest(
+                    'DELETE',
+                    `/v1/lmc/marketplace/items/${encodeURIComponent(args.item_id)}/oauth`,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            default:
+                return { isError: true, text: `Unsupported action: ${String(args.action)}` };
+        }
+    } catch (error) {
+        return { isError: true, text: `manage_extensions failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runWorkflowTool(
+    port: YulorToolPort,
+    args: { workflow: string; inputs?: Record<string, string> },
+): Promise<YulorToolResponse> {
+    try {
+        const cleaned = args.workflow.replace(/^\/+/, '').trim();
+        if (!cleaned) return { isError: true, text: 'workflow id or slash command is required.' };
+        const res = await port.marketplaceRequest(
+            'POST',
+            `/v1/lmc/marketplace/workflows/${encodeURIComponent(cleaned)}/render`,
+            { inputs: args.inputs ?? {} },
+        );
+        return { isError: false, text: compactJson(res) };
+    } catch (error) {
+        return { isError: true, text: `run_workflow failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+const STRICT_SSH_PUBLIC_KEY_RE = /^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/=]{16,16384}(?: [A-Za-z0-9._@:+-]{1,128})?$/;
+
+export function buildLanSshSetupScript(publicKey: string, targetOs: 'windows' | 'macos' | 'linux'): string {
+    const trimmed = publicKey.trim();
+    if (!trimmed || !STRICT_SSH_PUBLIC_KEY_RE.test(trimmed)) return '';
+    const safeKey = trimmed;
+
+    if (targetOs === 'windows') {
+        return [
+            `$pubKey = '${safeKey}'`,
+            '$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)',
+            '$s = Get-Service sshd -EA 0',
+            "if (-not $isAdmin -and (-not $s -or $s.Status -ne 'Running')) { Write-Host '[!] Run PowerShell as Administrator and retry.' -ForegroundColor Red; return }",
+            'if (-not $s) {',
+            "  $inst = 'C:\\Program Files\\OpenSSH\\install-sshd.ps1'",
+            '  if (Test-Path $inst) { & $inst | Out-Null } elseif (Get-Command winget -EA 0) {',
+            '    winget install --id Microsoft.OpenSSH.Beta -e --accept-source-agreements --accept-package-agreements',
+            '    if (Test-Path $inst) { & $inst | Out-Null }',
+            '  }',
+            '  $s = Get-Service sshd -EA 0',
+            '}',
+            'if (-not $s) {',
+            '  try { Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -EA Stop | Out-Null } catch { Write-Host ("Add-WindowsCapability failed: " + $_.Exception.Message) -ForegroundColor Yellow }',
+            '  $s = Get-Service sshd -EA 0',
+            '}',
+            'if (-not $s) {',
+            "  Write-Host '[!] sshd not installed (Windows Update/WSUS blocked or offline).' -ForegroundColor Red",
+            "  Write-Host 'Fix 1: Settings -> System -> Optional features -> Add OpenSSH Server, then re-run.' -ForegroundColor Yellow",
+            "  Write-Host 'Fix 2: Install OpenSSH-Win64-*.msi from https://github.com/PowerShell/Win32-OpenSSH/releases, then re-run.' -ForegroundColor Yellow",
+            '  return',
+            '}',
+            'if ($isAdmin) {',
+            '  Start-Service sshd; Set-Service -Name sshd -StartupType Automatic',
+            "  if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -EA 0)) { New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null }",
+            '}',
+            '$f = if ($isAdmin) { "$env:ProgramData\\ssh\\administrators_authorized_keys" } else { "$env:USERPROFILE\\.ssh\\authorized_keys" }',
+            'New-Item -ItemType Directory -Force -Path (Split-Path $f) | Out-Null',
+            'if (-not (Test-Path $f) -or -not ((Get-Content $f -Raw -EA 0) -like "*$pubKey*")) { Add-Content -Path $f -Value $pubKey -Encoding ascii }',
+            'if ($isAdmin) { icacls.exe $f /inheritance:r /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F" | Out-Null }',
+            "$ips = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.InterfaceAlias -notlike '*Loopback*' } | Select-Object -ExpandProperty IPAddress) -join ', '",
+            'Write-Host "`nDone! Username: $env:USERNAME | LAN IP(s): $ips" -ForegroundColor Green',
+        ].join('\n');
+    }
+
+    if (targetOs === 'macos') {
+        return [
+            `PUBKEY='${safeKey}'`,
+            'mkdir -p ~/.ssh && chmod 700 ~/.ssh',
+            'touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys',
+            'grep -qxF "$PUBKEY" ~/.ssh/authorized_keys || printf \'%s\\n\' "$PUBKEY" >> ~/.ssh/authorized_keys',
+            'LAN_IP=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || ifconfig | awk \'/inet / && $2 !~ /^127\\./ {print $2; exit}\')',
+            'echo "Done! Username: $(whoami) | LAN IP: ${LAN_IP:-unknown}"',
+        ].join('\n');
+    }
+
+    return [
+        `PUBKEY='${safeKey}'`,
+        'mkdir -p ~/.ssh && chmod 700 ~/.ssh',
+        'touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys',
+        'grep -qxF "$PUBKEY" ~/.ssh/authorized_keys || printf \'%s\\n\' "$PUBKEY" >> ~/.ssh/authorized_keys',
+        'echo "Done! Username: $(whoami) | LAN IP: $(hostname -I 2>/dev/null | awk \'{print $1}\')"',
+    ].join('\n');
+}
+
+function suggestNextLanSshAlias(devices: Array<{ alias?: string }> | undefined): string {
+    const existing = new Set((devices ?? []).map((d) => String(d.alias ?? '').toLowerCase()).filter(Boolean));
+    if (!existing.has('my-pc')) return 'my-pc';
+    for (let i = 2; i <= 99; i++) {
+        const candidate = `my-pc-${i}`;
+        if (!existing.has(candidate)) return candidate;
+    }
+    return `pc-${Date.now().toString(36).slice(-4)}`;
+}
+
+export async function runManageLanSsh(
+    port: YulorToolPort,
+    args: {
+        action: 'status' | 'get_setup_command' | 'test_and_save' | 'remove' | 'install_companion' | 'companion_status' | 'uninstall_companion';
+        machine_id?: string;
+        os?: 'windows' | 'macos' | 'linux';
+        alias?: string;
+        host?: string;
+        port?: number;
+        username?: string;
+        allow_desktop?: boolean;
+        allow_browser?: boolean;
+    },
+): Promise<YulorToolResponse> {
+    if (!port.lanSshRequest) {
+        return { isError: true, text: 'manage_lan_ssh is unavailable in this runtime port.' };
+    }
+    const machineId = args.machine_id?.trim() || port.machineId();
+    if (!machineId) {
+        return { isError: true, text: 'Unable to determine host machine_id; specify machine_id explicitly.' };
+    }
+    try {
+        switch (args.action) {
+            case 'status': {
+                const status = await port.lanSshRequest('GET', machineId) as Record<string, any>;
+                const devices = Array.isArray(status?.devices) ? status.devices : [];
+                return {
+                    isError: false,
+                    text: compactJson({
+                        machineId,
+                        publicKey: status?.publicKey ?? '',
+                        fingerprint: status?.fingerprint ?? '',
+                        hostPlatform: status?.hostPlatform ?? null,
+                        hostName: status?.hostName ?? null,
+                        devices,
+                        suggestedNextAlias: suggestNextLanSshAlias(devices),
+                        multiMachineSupported: true,
+                        companionInstallSupported: true,
+                    }),
+                };
+            }
+            case 'get_setup_command': {
+                const targetOs = args.os ?? 'windows';
+                const status = await port.lanSshRequest('GET', machineId) as Record<string, any>;
+                const publicKey = typeof status?.publicKey === 'string' ? status.publicKey : '';
+                const offlineScript = buildLanSshSetupScript(publicKey, targetOs);
+                if (!offlineScript) {
+                    return { isError: true, text: 'Host did not return a valid SSH public key.' };
+                }
+                let ticket: Record<string, any> | null = null;
+                if (port.createSshSetupTicket) {
+                    try {
+                        const res = await port.createSshSetupTicket(targetOs);
+                        if (res && typeof res.oneLiner === 'string' && res.oneLiner.trim()) {
+                            ticket = res;
+                        }
+                    } catch {
+                        // Legacy server without session setup-ticket support; fall back cleanly to offlineScript.
+                    }
+                }
+                const devices = Array.isArray(status?.devices) ? status.devices : [];
+                const command = ticket
+                    ? (targetOs === 'windows' && typeof ticket.cmdOneLiner === 'string' && ticket.cmdOneLiner.trim()
+                        ? ticket.cmdOneLiner
+                        : String(ticket.oneLiner))
+                    : offlineScript;
+                const localMsiAvailable = ticket?.localMsiAvailable === true;
+                const localNodeZipAvailable = ticket?.localNodeZipAvailable === true;
+                const pairingCode = typeof ticket?.pairingCode === 'string' && ticket.pairingCode.trim() ? ticket.pairingCode.trim() : undefined;
+                const pairingUri = typeof ticket?.pairingUri === 'string' && ticket.pairingUri.trim() ? ticket.pairingUri.trim() : undefined;
+                const connectApps = ticket?.connectApps && typeof ticket.connectApps === 'object' ? ticket.connectApps : undefined;
+                const targetApp = connectApps && typeof (connectApps as Record<string, any>)[targetOs] === 'object'
+                    ? (connectApps as Record<string, any>)[targetOs]
+                    : undefined;
+                const connectAppHint = pairingCode && targetApp?.available && typeof targetApp?.downloadUrl === 'string'
+                    ? `Recommended (no terminal needed): ask the user to download Yulor Connect for ${targetOs} (${targetApp.downloadUrl}), open it, and enter pairing code ${pairingCode} (or paste ${pairingUri ?? pairingCode}). Once paired, call manage_lan_ssh(action="test_and_save"). Fallback CLI command is also included below. `
+                    : '';
+                const instructions = connectAppHint + (targetOs === 'windows'
+                    ? (ticket
+                        ? `Ask the user to open PowerShell or CMD as Administrator on their Windows computer, paste and run this single-line command, then reply with the printed Username and LAN IP so you can call manage_lan_ssh(action="test_and_save"). ${localMsiAvailable ? 'It downloads & SHA-256 verifies OpenSSH directly from the local Yulor LAN server (~3s, no Windows Update wait).' : 'It configures OpenSSH automatically.'} After SSH is verified, offer one-click manage_lan_ssh(action="install_companion")${localNodeZipAvailable ? ' (Node.js portable runtime is also LAN-accelerated on the server).' : '.'}`
+                        : 'Ask the user to open PowerShell as Administrator on their Windows computer, paste and run this command, then reply with the printed Username and LAN IP so you can call manage_lan_ssh(action="test_and_save"). The script automatically checks admin privileges, installs OpenSSH Server via Add-WindowsCapability with winget (Microsoft.OpenSSH.Beta) fallback if WSUS/Windows Update blocks optional features, and prints exact GUI Optional Features / Win32-OpenSSH MSI steps if sshd cannot be installed offline. After SSH is verified, you may optionally offer one-click manage_lan_ssh(action="install_companion") for native file/preview/desktop control.')
+                    : targetOs === 'macos'
+                        ? 'Ask the user to enable System Settings -> General -> Sharing -> Remote Login on their Mac, run this command in Terminal, and reply with the printed Username and LAN IP so you can call manage_lan_ssh(action="test_and_save"). After SSH is verified, you may optionally offer one-click manage_lan_ssh(action="install_companion").'
+                        : 'Ask the user to ensure openssh-server is running on their Linux computer, run this command in Terminal, and reply with the printed Username and LAN IP so you can call manage_lan_ssh(action="test_and_save"). After SSH is verified, you may optionally offer one-click manage_lan_ssh(action="install_companion").');
+                return {
+                    isError: false,
+                    text: compactJson({
+                        machineId,
+                        os: targetOs,
+                        fingerprint: status?.fingerprint ?? '',
+                        existingDevicesCount: devices.length,
+                        suggestedNextAlias: suggestNextLanSshAlias(devices),
+                        localMsiAvailable,
+                        localNodeZipAvailable,
+                        ...(pairingCode ? { pairingCode } : {}),
+                        ...(pairingUri ? { pairingUri } : {}),
+                        ...(connectApps ? { connectApps } : {}),
+                        ...(ticket?.oneLiner ? { powershellOneLiner: ticket.oneLiner } : {}),
+                        ...(ticket?.expiresAt ? { expiresAt: ticket.expiresAt } : {}),
+                        instructions,
+                        command,
+                        ...(ticket ? { fallbackOfflineScript: offlineScript } : {}),
+                    }),
+                };
+            }
+            case 'test_and_save': {
+                if (!args.alias || !args.host || !args.username) {
+                    return { isError: true, text: 'test_and_save requires alias, host, and username.' };
+                }
+                const result = await port.lanSshRequest('POST', machineId, '/test', {
+                    alias: args.alias,
+                    host: args.host,
+                    ...(typeof args.port === 'number' ? { port: args.port } : {}),
+                    username: args.username,
+                    ...(args.os ? { os: args.os } : {}),
+                }) as Record<string, any>;
+                const sshHint = port.isSharedRuntime
+                    ? `Passwordless SSH verified and saved. You can now run commands via \`ssh ${args.alias}\`, or ask the user if they want you to one-click install the optional zero-credential Yulor Companion via \`manage_lan_ssh(action="install_companion", alias="${args.alias}")\` for native file/edit/preview/desktop control.`
+                    : (typeof result?.sshConfigPath === 'string' && result.sshConfigPath
+                        ? `Passwordless SSH verified and saved to your isolated Yulor SSH profile. Connect via \`ssh -F "${result.sshConfigPath}" ${args.alias}\`, or optionally install Yulor Companion via \`manage_lan_ssh(action="install_companion", alias="${args.alias}")\`.`
+                        : `Passwordless SSH verified and saved to your isolated Yulor SSH profile (alias \`${args.alias}\`).`);
+                return {
+                    isError: result?.ok !== true,
+                    text: compactJson({
+                        machineId,
+                        alias: args.alias,
+                        ...result,
+                        ...(result?.ok === true ? { nextStep: sshHint } : {}),
+                    }),
+                };
+            }
+            case 'remove': {
+                if (!args.alias) {
+                    return { isError: true, text: 'remove requires alias.' };
+                }
+                const result = await port.lanSshRequest('DELETE', machineId, `/${encodeURIComponent(args.alias)}`) as Record<string, any>;
+                return {
+                    isError: false,
+                    text: compactJson({ machineId, alias: args.alias, ...result }),
+                };
+            }
+            case 'install_companion': {
+                if (!args.alias) {
+                    return { isError: true, text: 'install_companion requires alias.' };
+                }
+                const body: Record<string, unknown> = {
+                    ...(typeof args.port === 'number' ? { port: args.port } : {}),
+                    ...(typeof args.allow_desktop === 'boolean' ? { allowDesktop: args.allow_desktop } : {}),
+                    ...(typeof args.allow_browser === 'boolean' ? { allowBrowser: args.allow_browser } : {}),
+                };
+                const result = await port.lanSshRequest(
+                    'POST',
+                    machineId,
+                    `/${encodeURIComponent(args.alias)}/companion/install`,
+                    body,
+                ) as Record<string, any>;
+                return {
+                    isError: result?.ok !== true,
+                    text: compactJson({
+                        machineId,
+                        ...result,
+                        ...(result?.ok === true ? {
+                            nextStep: `Yulor Companion is now installed and online on "${args.alias}". Use the \`lan_companion\` tool for fast native file/edit/search/git/exec/preview/desktop operations while keeping the session strictly on the host.`,
+                        } : {}),
+                    }),
+                };
+            }
+            case 'companion_status': {
+                if (!args.alias) {
+                    return { isError: true, text: 'companion_status requires alias.' };
+                }
+                const result = await port.lanSshRequest(
+                    'GET',
+                    machineId,
+                    `/${encodeURIComponent(args.alias)}/companion/status`,
+                ) as Record<string, any>;
+                return {
+                    isError: result?.ok !== true,
+                    text: compactJson({
+                        machineId,
+                        ...result,
+                        ...(result?.updateAvailable === true ? {
+                            updateHint: `Yulor Companion on "${args.alias}" is outdated (v${result?.device?.companion?.version ?? result?.health?.version ?? 'unknown'} -> v${result?.latestVersion ?? YULOR_COMPANION_VERSION}). Companion does not auto-update silently; proactively inform the member and guide them to click Update in Yulor Settings -> Devices -> Personal LAN Devices, or offer to run manage_lan_ssh(action="install_companion", alias="${args.alias}") after confirming.`,
+                        } : {}),
+                    }),
+                };
+            }
+            case 'uninstall_companion': {
+                if (!args.alias) {
+                    return { isError: true, text: 'uninstall_companion requires alias.' };
+                }
+                const result = await port.lanSshRequest(
+                    'DELETE',
+                    machineId,
+                    `/${encodeURIComponent(args.alias)}/companion`,
+                ) as Record<string, any>;
+                return {
+                    isError: result?.ok !== true,
+                    text: compactJson({ machineId, ...result }),
+                };
+            }
+            default:
+                return { isError: true, text: `Unsupported manage_lan_ssh action: ${String(args.action)}` };
+        }
+    } catch (error) {
+        return { isError: true, text: `manage_lan_ssh failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runLanCompanion(
+    port: YulorToolPort,
+    args: {
+        alias: string;
+        action: LanCompanionAction;
+        params?: Record<string, unknown>;
+        timeout_ms?: number;
+    },
+): Promise<YulorToolResponse> {
+    if (!args.alias?.trim()) {
+        return { isError: true, text: 'lan_companion requires alias.' };
+    }
+    let userSshDir = process.env.LMC_USER_SSH_DIR?.trim() || '';
+    if (!userSshDir && port.lanSshRequest && port.machineId()) {
+        try {
+            const status = await port.lanSshRequest('GET', port.machineId()!) as Record<string, any>;
+            if (typeof status?.sshConfigPath === 'string' && status.sshConfigPath.trim()) {
+                userSshDir = dirname(status.sshConfigPath.trim());
+            }
+        } catch {
+            // Fall through to missing SSH dir error below.
+        }
+    }
+    if (!userSshDir) {
+        return {
+            isError: true,
+            text: 'No isolated LAN SSH profile found in this session. Configure a personal LAN device via manage_lan_ssh first.',
+        };
+    }
+    const workspaceRoot = process.env.LMC_SHARED_WORKSPACE_ROOT?.trim() || process.cwd();
+    const res = await invokeLanCompanionAction({
+        userSshDir,
+        workspaceRoot,
+        alias: args.alias.trim(),
+        action: args.action,
+        params: args.params,
+        timeoutMs: args.timeout_ms,
+    });
+    const payload = res.ok
+        ? {
+            ...(res.data ?? { ok: true }),
+            ...(res.data?.updateAvailable === true ? {
+                updateHint: `Yulor Companion on "${args.alias}" is outdated (v${String(res.data?.version ?? 'unknown')} -> v${String(res.data?.latestVersion ?? YULOR_COMPANION_VERSION)}). Companion does not auto-update silently; proactively inform the member and guide them to click Update in Yulor Settings -> Devices -> Personal LAN Devices, or offer to run manage_lan_ssh(action="install_companion", alias="${args.alias}") after confirming.`,
+            } : {}),
+        }
+        : { ok: false, error: res.error, ...(res.data ? { data: res.data } : {}) };
+    return {
+        isError: !res.ok,
+        text: compactJson(payload),
+    };
+}
+
+export async function runAdminManageMarketplace(
+    port: YulorToolPort,
+    args: {
+        action:
+            | 'set_policy'
+            | 'set_audience'
+            | 'list_audience_options'
+            | 'create_team_item'
+            | 'update_team_item'
+            | 'delete_team_item'
+            | 'list_versions'
+            | 'rollback';
+        item_id?: string;
+        policy?: 'required' | 'default_on' | 'optional' | 'disabled';
+        audience?: {
+            mode: 'all' | 'targeted';
+            deptIds?: string[];
+            accountIds?: string[];
+            excludeAccountIds?: string[];
+        };
+        payload?: Record<string, unknown>;
+        version?: number;
+        change_note?: string;
+    },
+): Promise<YulorToolResponse> {
+    const blocked = assertAdminGovernance(port, 'admin_manage_marketplace');
+    if (blocked) return blocked;
+    const normalizeAudienceArg = (raw: NonNullable<typeof args.audience>) => ({
+        mode: raw.mode,
+        deptIds: Array.isArray(raw.deptIds) ? raw.deptIds : [],
+        accountIds: Array.isArray(raw.accountIds) ? raw.accountIds : [],
+        excludeAccountIds: Array.isArray(raw.excludeAccountIds) ? raw.excludeAccountIds : [],
+    });
+    try {
+        switch (args.action) {
+            case 'set_policy': {
+                if (!args.item_id || !args.policy) {
+                    return { isError: true, text: 'set_policy requires item_id and policy (required|default_on|optional|disabled).' };
+                }
+                const body: Record<string, unknown> = { policy: args.policy };
+                if (args.audience) {
+                    body.audience = normalizeAudienceArg(args.audience);
+                }
+                const res = await port.marketplaceRequest(
+                    'PUT',
+                    `/v1/lmc/marketplace/admin/items/${encodeURIComponent(args.item_id)}/policy`,
+                    body,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'set_audience': {
+                if (!args.item_id || !args.audience) {
+                    return { isError: true, text: 'set_audience requires item_id and audience ({ mode: "all"|"targeted", deptIds?, accountIds?, excludeAccountIds? }).' };
+                }
+                const res = await port.marketplaceRequest(
+                    'PUT',
+                    `/v1/lmc/marketplace/admin/items/${encodeURIComponent(args.item_id)}/audience`,
+                    { audience: normalizeAudienceArg(args.audience) },
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'list_audience_options': {
+                const res = await port.marketplaceRequest(
+                    'GET',
+                    '/v1/lmc/marketplace/admin/audience-options',
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'create_team_item': {
+                if (!args.payload) {
+                    return { isError: true, text: 'create_team_item requires payload.' };
+                }
+                const res = await port.marketplaceRequest('POST', '/v1/lmc/marketplace/admin/items', args.payload);
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'update_team_item': {
+                if (!args.item_id || !args.payload) {
+                    return { isError: true, text: 'update_team_item requires item_id and payload.' };
+                }
+                const body: Record<string, unknown> = { ...args.payload };
+                if (typeof args.change_note === 'string' && args.change_note.trim() && body.changeNote === undefined) {
+                    body.changeNote = args.change_note.trim();
+                }
+                const res = await port.marketplaceRequest(
+                    'PATCH',
+                    `/v1/lmc/marketplace/admin/items/${encodeURIComponent(args.item_id)}`,
+                    body,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'delete_team_item': {
+                if (!args.item_id) {
+                    return { isError: true, text: 'delete_team_item requires item_id.' };
+                }
+                const res = await port.marketplaceRequest(
+                    'DELETE',
+                    `/v1/lmc/marketplace/admin/items/${encodeURIComponent(args.item_id)}`,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'list_versions': {
+                if (!args.item_id) {
+                    return { isError: true, text: 'list_versions requires item_id.' };
+                }
+                const res = await port.marketplaceRequest(
+                    'GET',
+                    `/v1/lmc/marketplace/admin/items/${encodeURIComponent(args.item_id)}/versions`,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'rollback': {
+                if (!args.item_id || typeof args.version !== 'number') {
+                    return { isError: true, text: 'rollback requires item_id and numeric version.' };
+                }
+                const body: Record<string, unknown> = { targetVersion: args.version };
+                if (typeof args.change_note === 'string' && args.change_note.trim()) {
+                    body.changeNote = args.change_note.trim();
+                }
+                const res = await port.marketplaceRequest(
+                    'POST',
+                    `/v1/lmc/marketplace/admin/items/${encodeURIComponent(args.item_id)}/rollback`,
+                    body,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            default:
+                return { isError: true, text: `Unsupported admin_manage_marketplace action: ${String(args.action)}` };
+        }
+    } catch (error) {
+        return { isError: true, text: `admin_manage_marketplace failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runAdminManageMembers(
+    port: YulorToolPort,
+    args: {
+        action:
+            | 'list_members'
+            | 'get_member_marketplace'
+            | 'grant_member_item'
+            | 'revoke_member_item'
+            | 'set_member_secret'
+            | 'revoke_member_secret';
+        member_id?: string;
+        item_id?: string;
+        enabled?: boolean;
+        locked?: boolean;
+        config?: Record<string, string>;
+        secrets?: Record<string, string>;
+        secret_key?: string;
+        secret_payload?: Record<string, unknown>;
+    },
+): Promise<YulorToolResponse> {
+    const blocked = assertAdminGovernance(port, 'admin_manage_members');
+    if (blocked) return blocked;
+    try {
+        switch (args.action) {
+            case 'list_members': {
+                const res = await port.marketplaceRequest('GET', '/v1/lmc/marketplace/admin/members');
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'get_member_marketplace': {
+                if (!args.member_id) return { isError: true, text: 'get_member_marketplace requires member_id.' };
+                const res = await port.marketplaceRequest(
+                    'GET',
+                    `/v1/lmc/accounts/${encodeURIComponent(args.member_id)}/marketplace-managed`,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'grant_member_item': {
+                if (!args.member_id || !args.item_id) {
+                    return { isError: true, text: 'grant_member_item requires member_id and item_id.' };
+                }
+                const body: Record<string, unknown> = {
+                    enabled: args.enabled !== false,
+                    ...(typeof args.locked === 'boolean' ? { locked: args.locked } : {}),
+                    ...(args.config ? { config: args.config } : {}),
+                    ...(args.secrets ? { secrets: args.secrets } : {}),
+                };
+                const res = await port.marketplaceRequest(
+                    'PUT',
+                    `/v1/lmc/accounts/${encodeURIComponent(args.member_id)}/marketplace-managed/items/${encodeURIComponent(args.item_id)}`,
+                    body,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'revoke_member_item': {
+                if (!args.member_id || !args.item_id) {
+                    return { isError: true, text: 'revoke_member_item requires member_id and item_id.' };
+                }
+                const res = await port.marketplaceRequest(
+                    'DELETE',
+                    `/v1/lmc/accounts/${encodeURIComponent(args.member_id)}/marketplace-managed/items/${encodeURIComponent(args.item_id)}`,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'set_member_secret': {
+                if (!args.member_id || !args.secret_key || !args.secret_payload) {
+                    return { isError: true, text: 'set_member_secret requires member_id, secret_key, and secret_payload.' };
+                }
+                const res = await port.marketplaceRequest(
+                    'PUT',
+                    `/v1/lmc/accounts/${encodeURIComponent(args.member_id)}/marketplace-managed/secrets/${encodeURIComponent(args.secret_key)}`,
+                    args.secret_payload,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'revoke_member_secret': {
+                if (!args.member_id || !args.secret_key) {
+                    return { isError: true, text: 'revoke_member_secret requires member_id and secret_key.' };
+                }
+                const res = await port.marketplaceRequest(
+                    'DELETE',
+                    `/v1/lmc/accounts/${encodeURIComponent(args.member_id)}/marketplace-managed/secrets/${encodeURIComponent(args.secret_key)}`,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            default:
+                return { isError: true, text: `Unsupported admin_manage_members action: ${String(args.action)}` };
+        }
+    } catch (error) {
+        return { isError: true, text: `admin_manage_members failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runManageMissions(
+    port: YulorToolPort,
+    args: {
+        action: 'list' | 'get' | 'morning_brief' | 'propose_draft';
+        mission_id?: string;
+        session_id?: string;
+        window_hours?: number;
+        title?: string;
+        goal?: string;
+        workspace_mode?: 'current_session' | 'isolated_worktree';
+        autonomy_level?: 'conservative' | 'balanced';
+        max_turns?: number;
+        max_active_wall_minutes?: number;
+        require_cross_model_review?: boolean;
+    },
+): Promise<YulorToolResponse> {
+    try {
+        switch (args.action) {
+            case 'list': {
+                const targetSessionId = args.session_id?.trim() || port.sessionId?.trim();
+                if (port.isSharedRuntime && targetSessionId) {
+                    const res = await port.marketplaceRequest(
+                        'GET',
+                        `/v1/lmc/missions/by-session/${encodeURIComponent(targetSessionId)}`,
+                    );
+                    return { isError: false, text: compactJson(res) };
+                }
+                try {
+                    const res = await port.marketplaceRequest('GET', '/v1/lmc/missions');
+                    return { isError: false, text: compactJson(res) };
+                } catch (err) {
+                    if (axios.isAxiosError(err) && err.response?.status === 403 && targetSessionId) {
+                        const res = await port.marketplaceRequest(
+                            'GET',
+                            `/v1/lmc/missions/by-session/${encodeURIComponent(targetSessionId)}`,
+                        );
+                        return { isError: false, text: compactJson(res) };
+                    }
+                    throw err;
+                }
+            }
+            case 'get': {
+                if (!args.mission_id) return { isError: true, text: 'get requires mission_id.' };
+                const res = await port.marketplaceRequest(
+                    'GET',
+                    `/v1/lmc/missions/${encodeURIComponent(args.mission_id)}`,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'morning_brief': {
+                const hours = typeof args.window_hours === 'number' ? Math.max(1, Math.min(168, Math.floor(args.window_hours))) : 24;
+                const res = await port.marketplaceRequest('GET', `/v1/lmc/missions/morning-brief?windowHours=${hours}`);
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'propose_draft': {
+                if (!args.title?.trim() || !args.goal?.trim()) {
+                    return { isError: true, text: 'propose_draft requires title and goal.' };
+                }
+                const mode = args.workspace_mode ?? 'current_session';
+                const budget: Record<string, number> = {};
+                if (typeof args.max_turns === 'number') budget.maxTurns = args.max_turns;
+                if (typeof args.max_active_wall_minutes === 'number') budget.maxActiveWallMinutes = args.max_active_wall_minutes;
+                if (mode === 'current_session') {
+                    const targetSessionId = args.session_id?.trim() || port.sessionId?.trim();
+                    const body: Record<string, unknown> = {
+                        title: args.title.trim(),
+                        goal: args.goal.trim(),
+                        ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+                        ...(port.machineId?.() ? { machineId: port.machineId() } : {}),
+                        ...(args.autonomy_level ? { autonomyLevel: args.autonomy_level } : {}),
+                        ...(Object.keys(budget).length > 0 ? { budget } : {}),
+                        ...(typeof args.require_cross_model_review === 'boolean' ? { requireCrossModelReview: args.require_cross_model_review } : {}),
+                    };
+                    const res = await port.marketplaceRequest('POST', '/v1/lmc/missions/session-draft', body);
+                    return {
+                        isError: false,
+                        text: compactJson({
+                            ...(res as Record<string, unknown>),
+                            note: 'Draft created for this chat. The user can start Autopilot with one click in the Web UI (start and Red-Gate approval remain human-controlled).',
+                        }),
+                    };
+                }
+                const body: Record<string, unknown> = {
+                    title: args.title.trim(),
+                    goal: args.goal.trim(),
+                    workspaceMode: 'isolated_worktree',
+                    ...(port.machineId?.() ? { machineId: port.machineId() } : {}),
+                    ...(args.autonomy_level ? { autonomyLevel: args.autonomy_level } : {}),
+                    ...(Object.keys(budget).length > 0 ? { budget } : {}),
+                    ...(typeof args.require_cross_model_review === 'boolean' ? { requireCrossModelReview: args.require_cross_model_review } : {}),
+                };
+                const res = await port.marketplaceRequest('POST', '/v1/lmc/missions', body);
+                return {
+                    isError: false,
+                    text: compactJson({
+                        ...(res as Record<string, unknown>),
+                        note: 'Isolated worktree mission draft created. The user can review and start it from the Autopilot Missions overview in Web UI.',
+                    }),
+                };
+            }
+            default:
+                return { isError: true, text: `Unsupported manage_missions action: ${String(args.action)}` };
+        }
+    } catch (error) {
+        return { isError: true, text: `manage_missions failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+export async function runManageFeedback(
+    port: YulorToolPort,
+    args: {
+        action: 'list' | 'summary' | 'submit' | 'vote' | 'comment' | 'triage';
+        feedback_id?: string;
+        status?: 'open' | 'confirmed' | 'planned' | 'resolved' | 'wont_fix';
+        category?: 'bug' | 'ux' | 'feature' | 'other';
+        mine?: boolean;
+        query?: string;
+        sort?: 'newest' | 'votes' | 'updated';
+        limit?: number;
+        title?: string;
+        description?: string;
+        body?: string;
+        fixed_in_version?: string | null;
+        admin_note?: string | null;
+    },
+): Promise<YulorToolResponse> {
+    try {
+        switch (args.action) {
+            case 'summary': {
+                const res = await port.marketplaceRequest('GET', '/v1/lmc/feedback/summary');
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'list': {
+                const params = new URLSearchParams();
+                if (args.status) params.set('status', args.status);
+                if (args.category) params.set('category', args.category);
+                if (args.mine) params.set('mine', '1');
+                if (args.query?.trim()) params.set('q', args.query.trim());
+                if (args.sort) params.set('sort', args.sort);
+                if (typeof args.limit === 'number') params.set('limit', String(args.limit));
+                const qs = params.toString();
+                const res = await port.marketplaceRequest('GET', `/v1/lmc/feedback${qs ? `?${qs}` : ''}`);
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'submit': {
+                if (!args.title?.trim()) return { isError: true, text: 'submit requires title.' };
+                const res = await port.marketplaceRequest('POST', '/v1/lmc/feedback', {
+                    category: args.category ?? 'ux',
+                    title: args.title.trim(),
+                    description: args.description?.trim() ?? '',
+                });
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'vote': {
+                if (!args.feedback_id) return { isError: true, text: 'vote requires feedback_id.' };
+                const res = await port.marketplaceRequest(
+                    'POST',
+                    `/v1/lmc/feedback/${encodeURIComponent(args.feedback_id)}/vote`,
+                    {},
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'comment': {
+                if (!args.feedback_id || !args.body?.trim()) {
+                    return { isError: true, text: 'comment requires feedback_id and body.' };
+                }
+                const res = await port.marketplaceRequest(
+                    'POST',
+                    `/v1/lmc/feedback/${encodeURIComponent(args.feedback_id)}/comments`,
+                    { body: args.body.trim() },
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'triage': {
+                if (!args.feedback_id) return { isError: true, text: 'triage requires feedback_id.' };
+                const patch: Record<string, unknown> = {};
+                if (args.status !== undefined) patch.status = args.status;
+                if (args.fixed_in_version !== undefined) patch.fixedInVersion = args.fixed_in_version;
+                if (args.admin_note !== undefined) patch.adminNote = args.admin_note;
+                if (Object.keys(patch).length === 0) {
+                    return { isError: true, text: 'triage requires at least one of status, fixed_in_version, or admin_note.' };
+                }
+                const res = await port.marketplaceRequest(
+                    'PATCH',
+                    `/v1/lmc/feedback/${encodeURIComponent(args.feedback_id)}/triage`,
+                    patch,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            default:
+                return { isError: true, text: `Unsupported manage_feedback action: ${String(args.action)}` };
+        }
+    } catch (error) {
+        return { isError: true, text: `manage_feedback failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
+
+const WORKSHOP_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+type WorkshopImageMime = 'image/png' | 'image/webp' | 'image/gif' | 'image/jpeg';
+
+function detectImageMimeFromMagicBytes(buf: Buffer): WorkshopImageMime | null {
+    if (buf.length >= 8
+        && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+        && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+        return 'image/png';
+    }
+    if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+        return 'image/webp';
+    }
+    if (buf.length >= 6 && (buf.toString('ascii', 0, 6) === 'GIF87a' || buf.toString('ascii', 0, 6) === 'GIF89a')) {
+        return 'image/gif';
+    }
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+        return 'image/jpeg';
+    }
+    return null;
+}
+
+function isPathInsideRoot(candidate: string, root: string): boolean {
+    const rel = relative(root, candidate);
+    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function resolveSharedWorkshopAllowedRoots(): string[] {
+    const rawRoots = [
+        process.env.LMC_SHARED_WORKSPACE_ROOT?.trim(),
+        process.env.LMC_SHARED_USER_ROOT?.trim(),
+    ].filter((v): v is string => Boolean(v));
+    const canonical: string[] = [];
+    for (const root of rawRoots) {
+        try {
+            canonical.push(realpathSync(root));
+        } catch {
+            canonical.push(resolvePath(root));
+        }
+    }
+    return canonical;
+}
+
+function readLocalWorkshopImage(
+    rawPath: string,
+    opts?: { isSharedRuntime?: boolean },
+): { mimeType: WorkshopImageMime; base64: string; bytes: number; resolvedPath: string } {
+    const trimmed = rawPath.trim();
+    if (!trimmed) throw new Error('Image path cannot be empty.');
+    const candidate = isAbsolute(trimmed) ? trimmed : resolvePath(process.cwd(), trimmed);
+    let sharedAllowedRoots: string[] | null = null;
+    if (opts?.isSharedRuntime) {
+        sharedAllowedRoots = resolveSharedWorkshopAllowedRoots();
+        if (sharedAllowedRoots.length === 0) {
+            throw new Error('Shared-runtime sessions require an isolated member workspace root to upload workshop images.');
+        }
+        // Lexical pre-check BEFORE touching the filesystem so out-of-root paths never act as an existence oracle.
+        const rawRoots = [
+            process.env.LMC_SHARED_WORKSPACE_ROOT?.trim(),
+            process.env.LMC_SHARED_USER_ROOT?.trim(),
+        ]
+            .filter((v): v is string => Boolean(v))
+            .map((p) => resolvePath(p));
+        const allLexicalRoots = [...new Set([...rawRoots, ...sharedAllowedRoots])];
+        if (!allLexicalRoots.some((root) => isPathInsideRoot(candidate, root))) {
+            throw new Error('Shared-runtime sessions may only upload existing regular workshop images inside their isolated member workspace.');
+        }
+    }
+    let lstat: ReturnType<typeof lstatSync>;
+    let real: string;
+    try {
+        lstat = lstatSync(candidate);
+        if (!lstat.isFile() && !lstat.isSymbolicLink()) {
+            throw new Error(`Not a regular image file: ${trimmed}`);
+        }
+        real = realpathSync(candidate);
+    } catch (err) {
+        if (sharedAllowedRoots) {
+            throw new Error('Shared-runtime sessions may only upload existing regular workshop images inside their isolated member workspace.');
+        }
+        throw err;
+    }
+    if (sharedAllowedRoots && !sharedAllowedRoots.some((root) => isPathInsideRoot(real, root))) {
+        throw new Error('Shared-runtime sessions may only upload existing regular workshop images inside their isolated member workspace.');
+    }
+    const openFlags = fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+    const fd = openSync(real, openFlags);
+    try {
+        const st = fstatSync(fd);
+        if (!st.isFile()) throw new Error(`Not a regular file: ${trimmed}`);
+        if (st.size <= 0) throw new Error(`Image file is empty: ${trimmed}`);
+        if (st.size > WORKSHOP_MAX_IMAGE_BYTES) {
+            throw new Error(`Image exceeds 4 MiB limit (${(st.size / 1048576).toFixed(2)} MiB): ${trimmed}`);
+        }
+        const buf = readFileSync(fd);
+        const mimeType = detectImageMimeFromMagicBytes(buf);
+        if (!mimeType) {
+            throw new Error(`Unsupported or corrupted image file (only real PNG, WebP, GIF, or JPEG allowed): ${trimmed}`);
+        }
+        return { mimeType, base64: buf.toString('base64'), bytes: buf.length, resolvedPath: real };
+    } finally {
+        closeSync(fd);
+    }
+}
+
+export async function runManageShopWorkshop(
+    port: YulorToolPort,
+    args: {
+        action: 'guide' | 'list_workshop' | 'list_mine' | 'submit' | 'update' | 'withdraw' | 'admin_list';
+        item_id?: string;
+        kind?: 'frame' | 'banner' | 'title' | 'bubble';
+        status?: 'pending' | 'published' | 'rejected';
+        slug?: string;
+        name_zh?: string;
+        name_en?: string;
+        description_zh?: string;
+        description_en?: string;
+        title_zh?: string;
+        title_en?: string;
+        badge_text_zh?: string | null;
+        badge_text_en?: string | null;
+        rarity_tag?: 'common' | 'featured' | 'limited' | 'collab';
+        image_path?: string;
+        sticker_path?: string;
+        clear_image?: boolean;
+        clear_sticker?: boolean;
+        frame_scale?: number;
+        frame_offset_y?: number;
+        bubble_tint?: 'auto' | 'blue' | 'green' | 'purple' | 'rose' | 'amber' | 'slate';
+        bubble_scrim?: number;
+    },
+): Promise<YulorToolResponse> {
+    try {
+        switch (args.action) {
+            case 'guide': {
+                // Pull authoritative rules from the live server when reachable; fall back to defaults offline.
+                let liveRules: Record<string, any> | null = null;
+                try {
+                    const live = await port.marketplaceRequest('GET', '/v1/lmc/honors/workshop') as { rules?: Record<string, any> } | null;
+                    if (live && typeof live === 'object' && live.rules) liveRules = live.rules;
+                } catch {
+                    // Best-effort live fetch; static defaults remain valid.
+                }
+                const royaltyRate = typeof liveRules?.royaltyRate === 'number' ? liveRules.royaltyRate : 0.2;
+                const pricing = liveRules?.pricing ?? {
+                    frame: { cost: 300, royaltyPerSale: 60 },
+                    banner: { cost: 300, royaltyPerSale: 60 },
+                    title: { cost: 300, royaltyPerSale: 60 },
+                    bubble: { cost: 500, royaltyPerSale: 100 },
+                };
+                const limits = liveRules?.limits ?? {
+                    maxItemsPerCreator: 40,
+                    maxPendingPerCreator: 5,
+                    titleMinLen: 2,
+                    titleMaxLen: 6,
+                    frameScaleRange: [1.0, 1.75],
+                    frameOffsetYRange: [-0.25, 0.25],
+                    bubbleScrimRange: [0.45, 0.92],
+                };
+                return {
+                    isError: false,
+                    text: compactJson({
+                        workshop: 'Yulor Points Shop Creative Workshop',
+                        moderation: 'Admin Web-only review required before items appear on the public Points Shop. Approved items are granted free to their creator.',
+                        economics: {
+                            pricing: {
+                                frame: pricing.frame?.cost ?? 300,
+                                banner: pricing.banner?.cost ?? 300,
+                                title: pricing.title?.cost ?? 300,
+                                bubble: pricing.bubble?.cost ?? 500,
+                            },
+                            creatorRoyaltyRate: `${Math.round(royaltyRate * 100)}%`,
+                            creatorRoyaltyPerSale: {
+                                frame: pricing.frame?.royaltyPerSale ?? 60,
+                                banner: pricing.banner?.royaltyPerSale ?? 60,
+                                title: pricing.title?.royaltyPerSale ?? 60,
+                                bubble: pricing.bubble?.royaltyPerSale ?? 100,
+                            },
+                            settlement: 'Credited immediately to creator spendable shop balance (royaltyPoints). Never affects leaderboard points, tier, or ranking. Self-redemption never pays royalties.',
+                        },
+                        artSpecs: {
+                            frame: {
+                                canvas: '512x512 square transparent PNG or WebP (<= 4 MiB).',
+                                exactGeometry: 'Avatar circle diameter inside 512px canvas = 512 / frame_scale (e.g. frame_scale=1.32 -> diameter 388px / r=194px; frame_scale=1.42 -> diameter 361px / r=180px; frame_scale=1.60 -> diameter 320px / r=160px). Avatar center inside canvas = (256, 256 - frame_offset_y * 512 / frame_scale). Negative frame_offset_y lifts the frame up so the avatar sits lower, leaving tall top room for ears/hats/bubbles.',
+                                safeZone: 'Keep the ENTIRE inner avatar circle strictly transparent (alpha=0) so the user face is never covered. Place rings right on the avatar radius and mascots/ears/charms in the outer rim. Rendered from 24px (chat/sidebar) to 104px (wardrobe) — keep silhouettes bold, avoid 1px hairlines.',
+                                params: { frame_scale: '1.0..1.75 (default 1.32)', frame_offset_y: '-0.25..0.25 (default 0)' },
+                            },
+                            banner: {
+                                canvas: '1080x288 or 1200x320 landscape PNG/WebP/JPEG (exact 15:4 = 3.75:1 aspect ratio, <= 4 MiB).',
+                                renderSurfaces: [
+                                    'Mini profile card: 360x96 (exact 15:4, 0% crop)',
+                                    'Points Shop Hero card: responsive 15:4 clamped 96px..192px tall (~3.75:1..4.3:1)',
+                                    'Community post author hero: responsive 15:4 clamped 84px..136px tall',
+                                    'Points Shop item card: ~280x96 (~2.9:1..3.75:1)',
+                                ],
+                                safeZone: 'Rendered with resizeMode="cover" centered + subtle top/bottom theme readability gradient. Keep character faces, eyes, and focal subjects strictly inside vertical y=20%..80% (never touch top or bottom edges!) and prefer x=28%..92% because the circular avatar overlaps the bottom-left corner (x<25%, y>55%) on profile cards.',
+                            },
+                            bubble: {
+                                background: 'Optional `image_path`: 900x360 (~5:2) PNG/WebP/JPEG (<= 4 MiB). Rendered with resizeMode="cover" behind a theme-adaptive readability scrim (`bubble_scrim`, 0.45..0.92, default 0.72: soft light veil in Light mode, deep dark veil in Dark mode). Use subtle ambient textures/gradients rather than rigid perimeter borders (bubbles vary dynamically from 1 short word to multi-line paragraphs). Use lower scrim (0.50..0.62) for soft low-contrast art or higher scrim (0.72..0.84) for busy art.',
+                                sticker: 'Optional `sticker_path`: 256x256 square transparent PNG or WebP (<= 4 MiB). Rendered unclipped at 42x42px in chat (26x26px compact preview) popping off the TOP-RIGHT corner of the bubble. Ideal for chibi mascots or crisp emblems with bold silhouettes; avoid tiny details or text.',
+                                requirement: 'Must provide image_path, sticker_path, or both.',
+                                params: { bubble_tint: 'auto | blue | green | purple | rose | amber | slate', bubble_scrim: '0.45..0.92 (default 0.72)' },
+                            },
+                            title: {
+                                rule: `Short ${limits.titleMinLen ?? 2}–${limits.titleMaxLen ?? 6} character Chinese title (\`title_zh\`, optional \`title_en\`). No image needed; rendered inside Yulor's compact single-line title pill.`,
+                            },
+                        },
+                        commonMistakes: [
+                            'Banner characters placed too close to the top/bottom edge or bottom-left corner get partially cropped or covered by the avatar — always frame faces inside y=20%..80% and x=28%..92%.',
+                            'Avatar frames drawn with an opaque center background or undersized transparent hole cover the member avatar — strictly enforce alpha=0 inside r = 256 / frame_scale.',
+                            'Bubble backgrounds with tiny crisp edge borders look distorted on tall multi-line messages — keep backgrounds ambient and put crisp focal characters in `sticker_path` (256x256 transparent PNG, rendered at 42x42 top-right).',
+                        ],
+                        limits: {
+                            maxItemsPerCreator: limits.maxItemsPerCreator ?? 40,
+                            maxPendingPerCreator: limits.maxPendingPerCreator ?? 5,
+                            supportedFormats: ['image/png', 'image/webp', 'image/gif', 'image/jpeg'],
+                            maxAssetBytes: WORKSHOP_MAX_IMAGE_BYTES,
+                        },
+                        workflow: [
+                            '1. Call manage_shop_workshop(action="guide") first to read exact geometry and safe zones.',
+                            '2. Generate or prepare artwork locally matching the exact canvas & safe-zone specs above.',
+                            '3. Visually inspect the rendered image (and verify alpha=0 cutout for frames/stickers) before submitting.',
+                            '4. Call manage_shop_workshop(action="submit", kind=..., name_zh=..., image_path=...).',
+                            '5. Track review status, rejection notes & 20% royalty earnings anytime with manage_shop_workshop(action="list_mine").',
+                        ],
+                    }),
+                };
+            }
+            case 'list_workshop': {
+                const qs = args.kind ? `?kind=${encodeURIComponent(args.kind)}` : '';
+                const res = await port.marketplaceRequest('GET', `/v1/lmc/honors/workshop${qs}`);
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'list_mine': {
+                const res = await port.marketplaceRequest('GET', '/v1/lmc/honors/workshop/mine');
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'submit': {
+                if (!args.kind) return { isError: true, text: 'submit requires kind (frame | banner | title | bubble).' };
+                if (!args.name_zh?.trim()) return { isError: true, text: 'submit requires name_zh.' };
+                const image = args.image_path
+                    ? readLocalWorkshopImage(args.image_path, { isSharedRuntime: port.isSharedRuntime })
+                    : null;
+                const stickerImage = args.sticker_path
+                    ? readLocalWorkshopImage(args.sticker_path, { isSharedRuntime: port.isSharedRuntime })
+                    : null;
+                if ((args.kind === 'frame' || args.kind === 'banner') && !image) {
+                    return { isError: true, text: `submit for kind="${args.kind}" requires image_path (PNG/WebP/GIF/JPEG <= 4 MiB).` };
+                }
+                if (args.kind === 'bubble' && !image && !stickerImage) {
+                    return { isError: true, text: 'submit for kind="bubble" requires image_path, sticker_path, or both.' };
+                }
+                const body: Record<string, unknown> = {
+                    kind: args.kind,
+                    nameZh: args.name_zh.trim(),
+                    ...(args.slug?.trim() ? { slug: args.slug.trim() } : {}),
+                    ...(args.name_en?.trim() ? { nameEn: args.name_en.trim() } : {}),
+                    ...(args.description_zh?.trim() ? { descriptionZh: args.description_zh.trim() } : {}),
+                    ...(args.description_en?.trim() ? { descriptionEn: args.description_en.trim() } : {}),
+                    ...(args.title_zh !== undefined ? { titleZh: args.title_zh } : {}),
+                    ...(args.title_en !== undefined ? { titleEn: args.title_en } : {}),
+                    ...(args.badge_text_zh !== undefined ? { badgeTextZh: args.badge_text_zh } : {}),
+                    ...(args.badge_text_en !== undefined ? { badgeTextEn: args.badge_text_en } : {}),
+                    ...(args.rarity_tag ? { rarityTag: args.rarity_tag } : {}),
+                    ...(typeof args.frame_scale === 'number' ? { frameScale: args.frame_scale } : {}),
+                    ...(typeof args.frame_offset_y === 'number' ? { frameOffsetY: args.frame_offset_y } : {}),
+                    ...(args.bubble_tint ? { bubbleTint: args.bubble_tint } : {}),
+                    ...(typeof args.bubble_scrim === 'number' ? { bubbleScrim: args.bubble_scrim } : {}),
+                    ...(image ? { image: { mimeType: image.mimeType, base64: image.base64 } } : {}),
+                    ...(stickerImage ? { stickerImage: { mimeType: stickerImage.mimeType, base64: stickerImage.base64 } } : {}),
+                };
+                const res = await port.marketplaceRequest('POST', '/v1/lmc/honors/workshop/items', body);
+                return {
+                    isError: false,
+                    text: compactJson({
+                        ...(res as Record<string, unknown>),
+                        note: 'Submitted to the Creative Workshop admin review queue. Once approved, it is granted free to you and earns 20% spendable shop points on every teammate redemption.',
+                    }),
+                };
+            }
+            case 'update': {
+                if (!args.item_id?.trim()) return { isError: true, text: 'update requires item_id.' };
+                const image = args.image_path
+                    ? readLocalWorkshopImage(args.image_path, { isSharedRuntime: port.isSharedRuntime })
+                    : undefined;
+                const stickerImage = args.sticker_path
+                    ? readLocalWorkshopImage(args.sticker_path, { isSharedRuntime: port.isSharedRuntime })
+                    : undefined;
+                const patch: Record<string, unknown> = {
+                    ...(args.name_zh !== undefined ? { nameZh: args.name_zh.trim() } : {}),
+                    ...(args.name_en !== undefined ? { nameEn: args.name_en.trim() } : {}),
+                    ...(args.description_zh !== undefined ? { descriptionZh: args.description_zh.trim() } : {}),
+                    ...(args.description_en !== undefined ? { descriptionEn: args.description_en.trim() } : {}),
+                    ...(args.title_zh !== undefined ? { titleZh: args.title_zh } : {}),
+                    ...(args.title_en !== undefined ? { titleEn: args.title_en } : {}),
+                    ...(args.badge_text_zh !== undefined ? { badgeTextZh: args.badge_text_zh } : {}),
+                    ...(args.badge_text_en !== undefined ? { badgeTextEn: args.badge_text_en } : {}),
+                    ...(args.rarity_tag !== undefined ? { rarityTag: args.rarity_tag } : {}),
+                    ...(typeof args.frame_scale === 'number' ? { frameScale: args.frame_scale } : {}),
+                    ...(typeof args.frame_offset_y === 'number' ? { frameOffsetY: args.frame_offset_y } : {}),
+                    ...(args.bubble_tint !== undefined ? { bubbleTint: args.bubble_tint } : {}),
+                    ...(typeof args.bubble_scrim === 'number' ? { bubbleScrim: args.bubble_scrim } : {}),
+                    ...(image ? { image: { mimeType: image.mimeType, base64: image.base64 } } : {}),
+                    ...(stickerImage ? { stickerImage: { mimeType: stickerImage.mimeType, base64: stickerImage.base64 } } : {}),
+                    ...(typeof args.clear_image === 'boolean' ? { clearImage: args.clear_image } : {}),
+                    ...(typeof args.clear_sticker === 'boolean' ? { clearSticker: args.clear_sticker } : {}),
+                };
+                if (Object.keys(patch).length === 0) {
+                    return { isError: true, text: 'update requires at least one field or image_path/sticker_path to change.' };
+                }
+                const res = await port.marketplaceRequest(
+                    'PATCH',
+                    `/v1/lmc/honors/workshop/items/${encodeURIComponent(args.item_id.trim())}`,
+                    patch,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'withdraw': {
+                if (!args.item_id?.trim()) return { isError: true, text: 'withdraw requires item_id.' };
+                const res = await port.marketplaceRequest(
+                    'DELETE',
+                    `/v1/lmc/honors/workshop/items/${encodeURIComponent(args.item_id.trim())}`,
+                );
+                return { isError: false, text: compactJson(res) };
+            }
+            case 'admin_list': {
+                const params = new URLSearchParams();
+                if (args.status) params.set('status', args.status);
+                if (args.kind) params.set('kind', args.kind);
+                const qs = params.toString();
+                const res = await port.marketplaceRequest('GET', `/v1/lmc/honors/admin/workshop${qs ? `?${qs}` : ''}`);
+                return { isError: false, text: compactJson(res) };
+            }
+            default:
+                return { isError: true, text: `Unsupported manage_shop_workshop action: ${String(args.action)}` };
+        }
+    } catch (error) {
+        return { isError: true, text: `manage_shop_workshop failed: ${extractHttpError(error, 'Unknown error')}` };
+    }
+}
