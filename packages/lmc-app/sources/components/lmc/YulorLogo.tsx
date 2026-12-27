@@ -26,7 +26,8 @@ export interface YulorLogoProps {
 
 const VIEWBOX_SIZE = 64;
 const DEFAULT_RX = 17;
-const Y_STROKE_PATH = 'M18 18 28.5 29.5Q32 33.5 35.5 29.5L46 18M32 32V47';
+const KYA_BG = '#061A14';
+const KYA_K_STROKE_PATH = 'M16.5 13.5 H23 V50.5 H16.5 Z M26.75 32 L42.25 13.5 H49.75 L33.5 32.25 L49.75 50.5 H42.25 L26.75 32 Z';
 
 export function resolveBrandLogoPalette(accent?: string | null): {
     accent: BrandLogoAccent;
@@ -52,9 +53,9 @@ export function buildYulorLogoSvgString(
         + `<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">`
         + `<stop stop-color="${palette.start}"/><stop offset="1" stop-color="${palette.end}"/>`
         + `</linearGradient></defs>`
-        + `<rect width="64" height="64" rx="${DEFAULT_RX}" fill="url(#g)"/>`
-        + `<path d="${Y_STROKE_PATH}" fill="none" stroke="#FFFFFF" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>`
-        + `<circle cx="32" cy="47" r="3.75" fill="${palette.dot}"/>`
+        + `<rect width="64" height="64" rx="${DEFAULT_RX}" fill="${KYA_BG}"/>`
+        + `<path d="${KYA_K_STROKE_PATH}" fill="none" stroke="url(#g)" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>`
+        + `<circle cx="47.25" cy="32" r="2.75" fill="${palette.dot}"/>`
         + badge
         + `</svg>`;
 }
@@ -170,16 +171,16 @@ export const YulorLogo = React.memo(function YulorLogo({
                     React.createElement('stop', { offset: '100%', stopColor: palette.end }),
                 ),
             ),
-            React.createElement('rect', { width: VIEWBOX_SIZE, height: VIEWBOX_SIZE, rx, fill: `url(#${gradId})` }),
+            React.createElement('rect', { width: VIEWBOX_SIZE, height: VIEWBOX_SIZE, rx, fill: KYA_BG }),
             React.createElement('path', {
-                d: Y_STROKE_PATH,
+                d: KYA_K_STROKE_PATH,
                 fill: 'none',
-                stroke: '#FFFFFF',
-                strokeWidth: 7.5,
-                strokeLinecap: 'round',
-                strokeLinejoin: 'round',
+                stroke: `url(#${gradId})`,
+                strokeWidth: 2.4,
+                strokeLinecap: 'square',
+                strokeLinejoin: 'miter',
             }),
-            React.createElement('circle', { cx: 32, cy: 47, r: 3.75, fill: palette.dot }),
+            React.createElement('circle', { cx: 47.25, cy: 32, r: 2.75, fill: palette.dot }),
         );
         if (!hatOverlay) return mark;
         // Exact `size × size` layout box; the hat overlay hangs outside it without shifting layout.
@@ -235,16 +236,16 @@ export const YulorLogo = React.memo(function YulorLogo({
                 React.createElement(Stop, { offset: '100%', stopColor: palette.end }),
             ),
         ),
-        React.createElement(Rect, { width: VIEWBOX_SIZE, height: VIEWBOX_SIZE, rx, fill: `url(#${gradId})` }),
+        React.createElement(Rect, { width: VIEWBOX_SIZE, height: VIEWBOX_SIZE, rx, fill: KYA_BG }),
         React.createElement(Path, {
-            d: Y_STROKE_PATH,
+            d: KYA_K_STROKE_PATH,
             fill: 'none',
-            stroke: '#FFFFFF',
-            strokeWidth: 7.5,
-            strokeLinecap: 'round',
-            strokeLinejoin: 'round',
+            stroke: `url(#${gradId})`,
+            strokeWidth: 2.4,
+            strokeLinecap: 'square',
+            strokeLinejoin: 'miter',
         }),
-        React.createElement(Circle, { cx: 32, cy: 47, r: 3.75, fill: palette.dot }),
+        React.createElement(Circle, { cx: 47.25, cy: 32, r: 2.75, fill: palette.dot }),
     );
     if (!hatOverlay) return nativeMark;
     return React.createElement(
