@@ -1,0 +1,900 @@
+import './bundledImageTestSetup';
+import * as React from 'react';
+// @ts-expect-error local renderer has no declarations
+import { act, create } from 'react-test-renderer';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const state = vi.hoisted(() => ({
+    member: null as any,
+    viewerId: 'me',
+    shop: {} as Record<string, any>,
+    config: { leaderboardEnabled: true, honorsEnabled: true, pointsShopEnabled: true, holidayFramesEnabled: true, feedbackBoardEnabled: true, communityPlazaEnabled: true },
+}));
+const workshop = vi.hoisted(() => ({ withdraw: vi.fn(), review: vi.fn(), refresh: vi.fn() }));
+const spies = vi.hoisted(() => ({ show: vi.fn(), cheer: vi.fn(), patch: vi.fn(), buyTitle: vi.fn(), buyBanner: vi.fn(), buyBubble: vi.fn(), zoomImage: vi.fn(), picked: null as any }));
+
+vi.mock('@/constants/privateUiFeatures', () => ({ HIDE_COMMUNITY_AND_COSMETICS: false, HIDE_ENTERPRISE_ORG_SYNC: false }));
+vi.mock('react-native', () => ({
+    Image: 'Image', TextInput: 'TextInput', View: 'View', ScrollView: 'ScrollView', Platform: { OS: 'web' }, useWindowDimensions: () => ({ width: 390, height: 800 }),
+}));
+vi.mock('react-native-unistyles', () => ({
+    useUnistyles: () => ({ theme: { dark: false, colors: { surface: 'white', surfaceHigh: 'gainsboro', divider: 'silver', text: 'black', textSecondary: 'gray', textDestructive: 'red' } } }),
+}));
+vi.mock('@expo/vector-icons', () => ({ Ionicons: 'Ionicons' }));
+vi.mock('@/components/InteractionPressable', () => ({ InteractionPressable: 'Pressable' }));
+vi.mock('@/components/ImagePreviewModal', () => ({ openImagePreview: spies.zoomImage }));
+vi.mock('@/components/StyledText', () => ({ Text: 'Text' }));
+vi.mock('@/constants/Typography', () => ({ Typography: { default: () => ({}) } }));
+vi.mock('@/text', () => ({ getCurrentLanguage: () => 'en' }));
+vi.mock('@/modal', () => ({ Modal: { show: spies.show } }));
+vi.mock('@/components/ui/tokens', () => ({ lmcElevation: () => ({}) }));
+vi.mock('../lmcColors', () => ({ lmcColors: () => ({ brand: 'blue', brandInk: 'navy', subtle: 'whitesmoke' }) }));
+vi.mock('@/sync/apiLeaderboard', () => ({ toggleLeaderboardCheer: spies.cheer }));
+vi.mock('@/sync/apiHonors', async (load) => ({
+    ...(await load<typeof import('@/sync/apiHonors')>()),
+    resolveHonorBadgeMeta: (id: string) => ({ id, nameZh: id, nameEn: id, icon: 'ribbon', metal: 'gold' }),
+    withdrawMyWorkshopItem: workshop.withdraw,
+    adminReviewWorkshopItem: workshop.review,
+}));
+vi.mock('../settings/settingsPrimitives', () => ({
+    SettingsBadge: 'SettingsBadge', SettingsButton: 'SettingsButton', SettingsCard: 'SettingsCard',
+    useSettingsTokens: () => ({ theme: { colors: { text: 'black', textSecondary: 'gray' } }, tones: { danger: { fg: 'crimson' } }, radius: { control: 8 }, border: 'silver', inputBg: 'white' }),
+}));
+vi.mock('@/sync/apiAccounts', () => ({ accountRequest: vi.fn() }));
+vi.mock('../christmasSkinArt', () => ({ resolveSvgFactory: () => (tag: string, props: any, ...children: any[]) => React.createElement(tag, props, ...children) }));
+vi.mock('@/sync/useMemberHonors', () => ({
+    useCustomShopCosmetic: (id: string | null) => (id ? state.shop[id] ?? null : null),
+    useHonorAssetUrl: (url: string | null | undefined) => (url ? `blob:${url}` : null),
+    purchaseCustomTitle: spies.buyTitle,
+    purchaseCustomBanner: spies.buyBanner,
+    purchaseCustomBubble: spies.buyBubble,
+    useMemberHonor: () => ({ member: state.member, directory: { viewer: { accountId: state.viewerId } }, communityConfig: state.config }),
+    patchHonorDirectoryCheer: spies.patch,
+    refreshMyHonors: workshop.refresh,
+}));
+vi.mock('./shopImagePicker', () => ({ pickShopImage: async (done: (result: unknown) => void) => done(spies.picked) }));
+vi.mock('./MemberFramedAvatar', () => ({ MemberFramedAvatar: 'MemberFramedAvatar' }));
+vi.mock('../ChristmasAvatarFrame', () => ({ ChristmasAvatarFrame: 'ChristmasAvatarFrame' }));
+vi.mock('../NewYearAvatarFrame', () => ({ NewYearAvatarFrame: 'NewYearAvatarFrame' }));
+vi.mock('../HolidayAvatarFrame', () => ({ HolidayAvatarFrame: 'HolidayAvatarFrame' }));
+vi.mock('../holidaySkinArt', () => ({ isExtendedHolidaySkin: () => false }));
+vi.mock('@/components/usage/leaderboard/MemberAvatar', () => ({ MemberAvatar: 'MemberAvatar' }));
+
+import { AVATAR_FRAME_PALETTES } from '@/utils/lmc/honorFramePalettes';
+import { HONOR_FRAME_IDS, ILLUSTRATED_SHOP_BUBBLE_IDS, ILLUSTRATED_SHOP_FRAME_IDS, SHOP_BANNER_IDS, SHOP_FRAME_IDS, VECTOR_SHOP_BUBBLE_IDS, VECTOR_SHOP_FRAME_IDS, type VectorShopFrameId } from '@/sync/apiHonors';
+import { ILLUSTRATED_BUBBLE_PALETTES } from '@/utils/lmc/honorFramePalettes';
+import { ILLUSTRATED_BUBBLE_SPECS, ILLUSTRATED_PENDANT_SPECS, illustratedPendantBox, nineSliceWidths } from './honorIllustratedAssets';
+import { illustratedPreviewFit } from './ShopItemPreview';
+import { AvatarFrameOverlay } from './AvatarFrameOverlay';
+import { HonorAvatarFrame } from './HonorAvatarFrame';
+import { honorFrameShapes } from './honorFrameGeometry';
+import { HonorBadgePill, HonorBadgeTile } from './HonorBadgePill';
+import { HonorMedalArt, medalOutline, medalSilhouette } from './HonorMedalArt';
+import { HonorTitleBadge, TITLE_PLAQUE_MOTIFS, titlePlaqueKey } from './HonorTitleBadge';
+import { bubbleDraftArt, bubbleDraftFrom } from './BubbleStudio';
+import { PersonalCustomShop } from './PersonalCustomShop';
+import { UserMessageBubbleShell, bubbleMode, clampBubbleScrim, BUBBLE_INK_CSS } from './UserMessageBubbleShell';
+import { BUBBLE_THEME_PALETTES, BUBBLE_TINT_PALETTES } from '@/utils/lmc/honorFramePalettes';
+import { BUBBLE_ACCENT_TINTS, SHOP_BUBBLE_IDS } from '@/sync/apiHonors';
+import { ProfileBannerArt } from './ProfileBannerArt';
+import { ShopRarityPill } from './ShopRarityPill';
+import { MemberIdentityChip } from './MemberIdentityChip';
+import { MyWorkshopPanel, WorkshopReviewQueue, workshopRoyaltyTerms, workshopTotals } from './WorkshopPanels';
+import { honorCopy } from './honorCopy';
+import { MemberMiniProfileCard } from './MemberMiniProfileCard';
+import { ProfileHonorBlock } from './LeaderboardHonors';
+
+const badge = (id: string, isRare = false) => ({ id, rarityPercent: isRare ? 8 : 60, isRare, note: undefined });
+const member = () => ({
+    accountId: 'a', displayName: 'Ann', avatarUrl: null, department: null, highestTierLevel: 3, equippedFrameId: 'auto',
+    featuredBadge: badge('ach:one', true), showcaseBadges: [badge('ach:one', true), badge('ach:two')],
+    equippedTitle: null, equippedBannerId: null, totalUnlockedCount: 4, cheerCount: 2, cheeredByMe: false,
+});
+
+function render(element: React.ReactElement) {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    let tree: any;
+    act(() => { tree = create(element); });
+    return tree;
+}
+const byId = (tree: any, testID: string) => tree.root.findAll((n: any) => n.props.testID === testID && typeof n.type === 'string');
+
+beforeEach(() => {
+    state.member = member();
+    state.viewerId = 'me';
+    state.config = { ...state.config, honorsEnabled: true, leaderboardEnabled: true };
+    vi.clearAllMocks();
+});
+
+describe('honor frame art', () => {
+    it('draws every built-in frame and keeps the companion-dot corner clear', () => {
+        const ids = Object.keys(AVATAR_FRAME_PALETTES) as Array<keyof typeof AVATAR_FRAME_PALETTES>;
+        expect([...ids].sort()).toEqual([...HONOR_FRAME_IDS, ...VECTOR_SHOP_FRAME_IDS].sort());
+        expect([...SHOP_FRAME_IDS].sort()).toEqual([...ILLUSTRATED_SHOP_FRAME_IDS, ...VECTOR_SHOP_FRAME_IDS].sort());
+        for (const id of ids) {
+            const shapes = honorFrameShapes(id);
+            expect(shapes.length, id).toBeGreaterThan(1);
+            for (const shape of shapes) {
+                const points: Array<[number, number]> = shape.kind === 'dot'
+                    ? [[shape.cx, shape.cy], [shape.cx + shape.r * 0.7, shape.cy + shape.r * 0.7]]
+                    : shape.kind === 'arc' ? arcPoints(shape.d) : pathPoints(shape.d);
+                expect(points.flat().every(Number.isFinite), id).toBe(true);
+                expect(points.filter(([x, y]) => x > 26 && y > 26), id).toEqual([]);
+            }
+        }
+    });
+
+    it.each(['neko_ears', 'capy_chill', 'pixel_arcade', 'mecha_visor'])('lets %s reach past the avatar circle without leaving the canvas', (name) => {
+        const points = honorFrameShapes(`shop:frame_${name}` as VectorShopFrameId).flatMap((shape): Array<[number, number]> =>
+            shape.kind === 'dot' ? [[shape.cx, shape.cy]] : shape.kind === 'arc' ? arcPoints(shape.d) : pathPoints(shape.d));
+        expect(Math.max(...points.map(([x, y]) => Math.hypot(x - 18, y - 18)))).toBeGreaterThan(24);
+        for (const [x, y] of points) for (const value of [x, y]) {
+            expect(value).toBeGreaterThanOrEqual(-10);
+            expect(value).toBeLessThanOrEqual(46);
+        }
+    });
+});
+
+/** Points along M, L, C, Q and Z commands, so a curve is checked and not only its ends. */
+function pathPoints(d: string): Array<[number, number]> {
+    const points: Array<[number, number]> = [];
+    let from: [number, number] = [0, 0];
+    for (const [, command, body] of d.matchAll(/([MLCQZ])([^MLCQZ]*)/g)) {
+        const n = (body.match(/-?[\d.]+/g) ?? []).map(Number);
+        const size = command === 'C' ? 6 : command === 'Q' ? 4 : 2;
+        expect(n.length % size, d).toBe(0);
+        for (let i = 0; i < n.length; i += size) {
+            const nodes: Array<[number, number]> = [from];
+            for (let k = 0; k < size; k += 2) nodes.push([n[i + k], n[i + k + 1]]);
+            if (command === 'M') points.push(nodes[1]);
+            else for (let t = 0; t <= 1; t += 0.05) {
+                let row = nodes;
+                while (row.length > 1) row = row.slice(1).map(([x, y], k) => [row[k][0] + (x - row[k][0]) * t, row[k][1] + (y - row[k][1]) * t]);
+                points.push(row[0]);
+            }
+            from = nodes[nodes.length - 1];
+        }
+    }
+    return points;
+}
+
+/** Points along an arc path, so the whole stroke is checked and not only its ends. */
+function arcPoints(d: string): Array<[number, number]> {
+    const [x1, y1, radius, , , large, , x2, y2] = d.slice(1).replace('A', ' ').split(' ').map(Number);
+    const from = Math.atan2(y1 - 18, x1 - 18);
+    let sweep = (Math.atan2(y2 - 18, x2 - 18) - from + Math.PI * 2) % (Math.PI * 2);
+    if (large && sweep < Math.PI) sweep += Math.PI * 2;
+    return Array.from({ length: 73 }, (_, i) => {
+        const a = from + (sweep * i) / 72;
+        return [18 + radius * Math.cos(a), 18 + radius * Math.sin(a)];
+    });
+}
+
+describe('uploaded cosmetics', () => {
+    beforeEach(() => {
+        state.shop = {
+            'shop:custom_frame_mascot': { assetUrl: '/frame.png', frameScale: 1.5, frameOffsetY: -0.1 },
+            'banner:custom_sky': { assetUrl: '/banner.png' },
+        };
+    });
+
+    it('lays an uploaded frame over the avatar at its saved alignment, out of the way of touches', () => {
+        const tree = render(React.createElement(AvatarFrameOverlay, { frameId: 'shop:custom_frame_mascot', outerSize: 40 }));
+        const box = byId(tree, 'avatar-frame')[0];
+        expect(box.props.pointerEvents).toBe('none');
+        expect(box.props.style).toMatchObject({ position: 'absolute', width: 60, height: 60, left: -10, top: -14 });
+        expect(tree.root.findByType('Image').props.source).toEqual({ uri: 'blob:/frame.png' });
+        act(() => tree.root.findByType('Image').props.onError());
+        expect(tree.toJSON()).toBeNull();
+    });
+
+    it('prefers unsaved artwork and alignment, and clamps what is out of range', () => {
+        const tree = render(React.createElement(AvatarFrameOverlay, {
+            frameId: 'shop:custom_frame_mascot', outerSize: 40, previewOverride: { assetSrc: 'data:image/png;base64,AA', frameScale: 9, frameOffsetY: 0.05 },
+        }));
+        expect(byId(tree, 'avatar-frame')[0].props.style).toMatchObject({ width: 70, left: -15, top: -13 });
+        expect(tree.root.findByType('Image').props.source).toEqual({ uri: 'data:image/png;base64,AA' });
+    });
+
+    it('covers a banner with the uploaded picture and draws nothing for art it does not know', () => {
+        const tree = render(React.createElement(ProfileBannerArt, { bannerId: 'banner:custom_sky', height: 88 }));
+        expect(tree.root.findByType('Image').props).toMatchObject({ resizeMode: 'cover', source: { uri: 'blob:/banner.png' } });
+        expect(render(React.createElement(AvatarFrameOverlay, { frameId: 'shop:custom_frame_gone', outerSize: 40 })).toJSON()).toBeNull();
+        expect(render(React.createElement(ProfileBannerArt, { bannerId: 'banner:shop_future' as any })).toJSON()).toBeNull();
+        expect(render(React.createElement(HonorAvatarFrame, { frameId: 'shop:frame_future' as any, outerSize: 40 })).toJSON()).toBeNull();
+    });
+
+    it('draws a scene for every built-in banner', () => {
+        for (const bannerId of SHOP_BANNER_IDS) {
+            const tree = render(React.createElement(ProfileBannerArt, { bannerId }));
+            expect(tree.root.findAllByType('path').length, bannerId).toBeGreaterThan(4);
+            expect(JSON.stringify(tree.toJSON()), bannerId).not.toMatch(/NaN|undefined/);
+        }
+    });
+
+    it('tags a card with the admin wording first, then its rarity', () => {
+        const label = (item: object, zh = true) => {
+            const tree = render(React.createElement(ShopRarityPill, { item, zh }));
+            return tree.toJSON() ? tree.root.findByType('Text').props.children : null;
+        };
+        expect(label({ rarityTag: 'collab', badgeTextZh: '萌宠系列' })).toBe('萌宠系列');
+        expect(label({ rarityTag: 'collab', badgeTextZh: null })).toBe('联名限定');
+        expect(label({ rarityTag: 'limited' }, false)).toBe('Limited');
+        expect(label({})).toBeNull();
+    });
+});
+
+describe('per-member custom banner', () => {
+    it('draws banner:member_custom from the asset URL it is given, on the card and in the ladder', () => {
+        const art = render(React.createElement(ProfileBannerArt, { bannerId: 'banner:member_custom', assetUrl: '/mine.png' }));
+        expect(art.root.findByType('Image').props).toMatchObject({ resizeMode: 'cover', source: { uri: 'blob:/mine.png' } });
+        expect(render(React.createElement(ProfileBannerArt, { bannerId: 'banner:member_custom' })).root.findAllByType('Image')).toHaveLength(0);
+        // A stray URL never replaces built-in art.
+        expect(render(React.createElement(ProfileBannerArt, { bannerId: 'banner:shop_aurora', assetUrl: '/mine.png' })).root.findAllByType('Image')).toHaveLength(0);
+        state.member = { ...member(), equippedBannerId: 'banner:member_custom', equippedBannerAssetUrl: '/mine.png' };
+        const card = render(React.createElement(MemberMiniProfileCard, { accountId: 'a', onClose: vi.fn() }));
+        expect(card.root.findByType('Image').props.source).toEqual({ uri: 'blob:/mine.png' });
+        const ladder = render(React.createElement(ProfileHonorBlock, { accountId: 'a', isMe: false, compact: true }));
+        expect(ladder.root.findByType('Image').props.source).toEqual({ uri: 'blob:/mine.png' });
+    });
+});
+
+describe('PersonalCustomShop', () => {
+    const honors = (points: number, slots: object = {}, cosmetics: object = {}) => ({
+        highestTierLevel: 2,
+        wallet: { availablePoints: points, earnedPoints: points, spentPoints: 0 },
+        cosmetics: { frameId: 'auto', titleId: null, bannerId: null, ...cosmetics },
+        customSlots: { titleCost: 1000, bannerCost: 1000, titleMinLen: 2, titleMaxLen: 6, customTitle: null, customBanner: null, ...slots },
+    });
+    const run = async (action: () => Promise<unknown>) => { try { await action(); } catch { /* the pane shows the error */ } };
+    const shop = (myHonors: object, extra: object = {}) => {
+        const save = vi.fn().mockResolvedValue(undefined);
+        const tree = render(React.createElement(PersonalCustomShop, { kinds: ['title', 'banner'], myHonors, zh: false, run, save, avatar: { name: 'A' }, ...extra } as any));
+        return {
+            tree,
+            save,
+            node: (id: string) => byId(tree, id)[0],
+            press: (id: string) => act(async () => { await byId(tree, id)[0].props.onPress(); }),
+            type: (value: string) => act(async () => byId(tree, 'community-custom-title-input')[0].props.onChangeText(value)),
+        };
+    };
+
+    beforeEach(() => {
+        spies.buyTitle.mockResolvedValue({});
+        spies.buyBanner.mockResolvedValue({});
+        spies.picked = { mimeType: 'image/png', base64: 'AAAA', src: 'data:image/png;base64,AAAA' };
+    });
+
+    it('prices both cards at 1,000 points and asks twice before buying a title', async () => {
+        const ui = shop(honors(1500));
+        expect(ui.node('community-custom-title-buy').props).toMatchObject({ accessibilityLabel: 'Customize · 1000 pts', disabled: true });
+        await ui.type(' N ');
+        expect(ui.node('community-custom-title-buy').props.disabled).toBe(true);
+        await ui.type('  Hi   yo ');
+        expect(ui.node('community-custom-title-preview').props.children).toBe('Hi yo');
+        await ui.press('community-custom-title-buy');
+        expect(spies.buyTitle).not.toHaveBeenCalled();
+        await ui.press('community-custom-title-confirm-cancel');
+        expect(byId(ui.tree, 'community-custom-title-confirm')).toHaveLength(0);
+        await ui.press('community-custom-title-buy');
+        await ui.press('community-custom-title-confirm-buy');
+        expect(spies.buyTitle).toHaveBeenCalledWith('Hi yo');
+        expect(ui.node('community-custom-title-input').props.value).toBe('');
+    });
+
+    it('rejects a title that is too long or unchanged', async () => {
+        const ui = shop(honors(1500, { customTitle: { text: 'Pilot', updatedAt: 1 } }));
+        await ui.type('x'.repeat(7));
+        expect(ui.node('community-custom-title-buy').props.disabled).toBe(true);
+        await ui.type('Pilot');
+        expect(ui.node('community-custom-title-buy').props.disabled).toBe(true);
+        expect(ui.node('community-custom-title-count').props.children).toBe('Same as your current custom title');
+    });
+
+    it('warns that the single slot is replaced, and keeps the draft when the purchase fails', async () => {
+        spies.buyTitle.mockRejectedValue(new Error('refused'));
+        const ui = shop(honors(1000, { customTitle: { text: 'Old', updatedAt: 1 } }));
+        await ui.type('Fresh');
+        expect(ui.node('community-custom-title-buy').props.accessibilityLabel).toBe('Replace · 1000 pts');
+        await ui.press('community-custom-title-buy');
+        expect(ui.node('community-custom-title-confirm').findByProps({ accessibilityRole: 'alert' }).props.children).toContain('replaces your current one');
+        await ui.press('community-custom-title-confirm-buy');
+        expect(spies.buyTitle).toHaveBeenCalledTimes(1);
+        expect(ui.node('community-custom-title-input').props.value).toBe('Fresh');
+    });
+
+    it('blocks both purchases when points are short, but still lets an owned slot be equipped for free', async () => {
+        const ui = shop(honors(999, { customTitle: { text: 'Old', updatedAt: 1 }, customBanner: { assetUrl: '/mine.png', updatedAt: 1 } }, { titleId: 'title:member_custom' }));
+        await ui.type('Fresh');
+        await ui.press('community-custom-banner-pick');
+        for (const id of ['community-custom-title-buy', 'community-custom-banner-buy']) {
+            expect(ui.node(id).props).toMatchObject({ accessibilityLabel: '1 pts short', disabled: true });
+        }
+        await ui.press('community-custom-title-equip');
+        await ui.press('community-custom-banner-equip');
+        expect(ui.save.mock.calls).toEqual([[{ titleId: null }], [{ bannerId: 'banner:member_custom' }]]);
+        expect(spies.buyTitle).not.toHaveBeenCalled();
+        expect(spies.buyBanner).not.toHaveBeenCalled();
+    });
+
+    it('previews a picked banner at 96 high, then buys it after a second confirmation', async () => {
+        const ui = shop(honors(1000));
+        expect(ui.node('community-custom-banner-buy').props.disabled).toBe(true);
+        spies.picked = 'size';
+        await ui.press('community-custom-banner-pick');
+        expect(ui.node('community-custom-banner-error').props.children).toContain('4 MB');
+        expect(ui.node('community-custom-banner-buy').props.disabled).toBe(true);
+        spies.picked = { mimeType: 'image/png', base64: 'AAAA', src: 'data:image/png;base64,AAAA' };
+        await ui.press('community-custom-banner-pick');
+        expect(byId(ui.tree, 'community-custom-banner-error')).toHaveLength(0);
+        const art = ui.node('community-custom-banner-art');
+        expect(art.props.style.height).toBe(96);
+        expect(art.findByType('Image').props.source).toEqual({ uri: 'data:image/png;base64,AAAA' });
+        await ui.press('community-custom-banner-buy');
+        expect(spies.buyBanner).not.toHaveBeenCalled();
+        await ui.press('community-custom-banner-confirm-buy');
+        expect(spies.buyBanner).toHaveBeenCalledWith({ mimeType: 'image/png', base64: 'AAAA' });
+    });
+
+    it('shows only the cards its filter asks for, and nothing on a server without custom slots', () => {
+        const titles = shop(honors(1000), { kinds: ['title'] });
+        expect(byId(titles.tree, 'community-custom-title')).toHaveLength(1);
+        expect(byId(titles.tree, 'community-custom-banner')).toHaveLength(0);
+        expect(shop(honors(1000), { kinds: [] }).tree.toJSON()).toBeNull();
+        expect(shop({ ...honors(1000), customSlots: undefined }).tree.toJSON()).toBeNull();
+    });
+});
+
+describe('HonorTitleBadge', () => {
+    const MEME_TITLES = [
+        'title:shop_meme_banned', 'title:shop_meme_big_fish', 'title:shop_meme_bay_bun', 'title:shop_meme_no_heartburn', 'title:shop_meme_apologies',
+        'title:shop_prompt_wizard', 'title:shop_meme_soon', 'title:shop_meme_deepthink', 'title:shop_meme_quota_reset', 'title:shop_coffee_coder',
+        'title:shop_night_owl', 'title:shop_pixel_artisan', 'title:shop_bug_hunter', 'title:shop_star_voyager',
+    ];
+
+    it('gives every built-in shop title its own plaque and motif', () => {
+        const keys = MEME_TITLES.map(titlePlaqueKey);
+        expect(keys).not.toContain('plain');
+        expect(new Set(keys).size).toBe(MEME_TITLES.length);
+        expect(new Set(keys.map((key) => JSON.stringify(TITLE_PLAQUE_MOTIFS[key]))).size).toBe(MEME_TITLES.length);
+        expect(keys.slice(0, 9)).toEqual(['banned', 'bigFish', 'bayBun', 'mint', 'apologies', 'correct', 'soon', 'deepThink', 'quota']);
+    });
+
+    it('maps custom, achievement, special and tier titles, and falls back to a plain ribbon', () => {
+        expect(titlePlaqueKey('title:member_custom')).toBe('custom');
+        expect(titlePlaqueKey('title:ach_weeklyChampion')).toBe('achievement');
+        expect(titlePlaqueKey('title:special:alpha_pioneer')).toBe('special');
+        expect(titlePlaqueKey('title:tier_explorer')).toBe('tier');
+        expect(titlePlaqueKey('title:shop_custom_anything')).toBe('plain');
+        expect(titlePlaqueKey(null)).toBe('plain');
+    });
+
+    it('draws the motif twice around the label and keeps the test id on the text', () => {
+        const tree = render(React.createElement(HonorTitleBadge, { titleId: 'title:shop_meme_soon', label: 'Shipping next week', testID: 't' }));
+        expect(byId(tree, 't')[0].props.children).toBe('Shipping next week');
+        expect(byId(tree, 't-plaque')[0].props.style.borderStyle).toBe('dashed');
+        expect(tree.root.findAllByType('svg')).toHaveLength(2);
+        expect(tree.root.findAllByType('path')).toHaveLength(TITLE_PLAQUE_MOTIFS.soon.length * 2);
+        expect(JSON.stringify(tree.toJSON())).not.toMatch(/NaN|undefined/);
+    });
+
+    it('shows the equipped title as a plaque on the mini card and the ladder profile', () => {
+        state.member = { ...member(), equippedTitle: { id: 'title:member_custom', zh: 'z', en: 'Keyboard bard' } };
+        for (const [element, id] of [
+            [React.createElement(MemberMiniProfileCard, { accountId: 'a', onClose: vi.fn() }), 'member-mini-title'],
+            [React.createElement(ProfileHonorBlock, { accountId: 'a', isMe: false, compact: true }), 'leaderboard-honor-title'],
+        ] as const) {
+            const tree = render(element);
+            expect(byId(tree, id)[0].props.children).toBe('Keyboard bard');
+            expect(byId(tree, `${id}-plaque`)).toHaveLength(1);
+        }
+    });
+});
+
+describe('HonorMedalArt', () => {
+    it('gives each category and each special style a different silhouette', () => {
+        const shapes = [
+            ...['usage', 'knowledge', 'ecosystem', 'prestige'].map((category) => medalSilhouette({ category })),
+            ...(['obsidian_gold', 'azure_gold', 'crimson_gold', 'emerald_jade', 'amethyst_prism', 'champagne_gold'] as const).map((style) => medalSilhouette({ style })),
+        ];
+        expect(new Set(shapes).size).toBe(10);
+        // The winged shield shares the shield outline and adds wings; every other outline is unique.
+        const outlines = shapes.filter((shape) => shape !== 'wingShield').map((shape) => medalOutline(shape));
+        expect(new Set(outlines).size).toBe(9);
+        expect(outlines.join(' ')).not.toMatch(/NaN|undefined/);
+        expect(medalSilhouette({ category: 'unknown' })).toBe('disc');
+    });
+
+    it('sculpts a large medal in layers and keeps a small one to its body', () => {
+        const keys = (props: object) => render(React.createElement(HonorMedalArt, props as any)).root.findAllByType('path').map((n: any) => n.props['data-part']);
+        const large = keys({ look: { icon: 'trophy', style: 'azure_gold' }, size: 44, isRare: true });
+        expect(large).toEqual(['ribbon-a', 'ribbon-b', 'wings', 'body', 'face', 'specular', 'glint']);
+        const small = keys({ look: { icon: 'trophy', metal: 'gold', category: 'usage' }, size: 16 });
+        expect(small).toEqual(['body', 'face', 'specular']);
+        expect(keys({ look: { icon: 'trophy', metal: 'gold' }, size: 44, isRare: true, locked: true })).not.toContain('glint');
+    });
+
+    it('shows a lock on a locked medal, and puts the medal inside the name pill and the tile', () => {
+        const locked = render(React.createElement(HonorMedalArt, { look: { icon: 'trophy', metal: 'gold' }, locked: true }));
+        expect(locked.root.findByType('Ionicons' as any).props.name).toBe('lock-closed');
+        const pill = render(React.createElement(HonorBadgePill, { look: { icon: 'flame', metal: 'silver', category: 'knowledge' }, label: 'Streak' }));
+        expect(pill.root.findByType('svg').props['data-yulor-medal']).toBe('shield');
+        const tile = render(React.createElement(HonorBadgeTile, { look: { icon: 'flame', style: 'crimson_gold' }, name: 'Year one', rarityPercent: 5, isRare: true, testID: 'tile' }));
+        expect(tile.root.findByType('svg').props['data-yulor-medal']).toBe('rosette');
+        expect(tile.root.findAllByType('path').map((n: any) => n.props['data-part'])).toContain('glint');
+    });
+});
+
+describe('illustrated avatar pendants', () => {
+    it.each([...ILLUSTRATED_SHOP_FRAME_IDS])('draws %s whole, at its own scale, without taking touches', (frameId) => {
+        expect(Object.keys(ILLUSTRATED_PENDANT_SPECS).sort()).toEqual([...ILLUSTRATED_SHOP_FRAME_IDS].sort());
+        for (const outerSize of [26, 32, 72]) {
+            const tree = render(React.createElement(HonorAvatarFrame, { frameId, outerSize, testID: 'pendant' }));
+            const box = illustratedPendantBox(frameId, outerSize);
+            const node = byId(tree, 'pendant')[0];
+            expect(node.props.pointerEvents).toBe('none');
+            expect(node.props.style).toEqual({ position: 'absolute', left: box.left, top: box.top, width: box.size, height: box.size, zIndex: 2 });
+            expect(node.props.style.overflow).toBeUndefined();
+            const image = tree.root.findByType('Image');
+            // The picture fills its own box and is contained in it: nothing is cropped.
+            expect(image.props.resizeMode).toBe('contain');
+            expect(image.props.style).toEqual({ width: box.size, height: box.size });
+            expect(image.props.source).toBe(ILLUSTRATED_PENDANT_SPECS[frameId].source);
+        }
+    });
+
+    it('hides a pendant whose picture fails to load', () => {
+        const tree = render(React.createElement(HonorAvatarFrame, { frameId: 'shop:frame_qq_frog_slacking', outerSize: 32 }));
+        act(() => { tree.root.findByType('Image').props.onError(); });
+        expect(tree.toJSON()).toBeNull();
+    });
+
+    it.each([...ILLUSTRATED_SHOP_FRAME_IDS])('fits %s inside a shop tile and a list thumbnail', (frameId) => {
+        for (const [height, preferred] of [[136, 72], [60, 32], [72, 48]]) {
+            const fit = illustratedPreviewFit(frameId, height, preferred);
+            const box = illustratedPendantBox(frameId, fit.size);
+            // The avatar is centred in the tile, then moved by `shift`.
+            const top = (height - fit.size) / 2 + fit.shift + box.top;
+            expect(fit.size).toBeGreaterThanOrEqual(12);
+            expect(top, `${frameId} top in ${height}`).toBeGreaterThanOrEqual(0);
+            expect(top + box.size, `${frameId} bottom in ${height}`).toBeLessThanOrEqual(height);
+        }
+    });
+});
+
+describe('UserMessageBubbleShell', () => {
+    const shell = (props: object) => render(React.createElement(UserMessageBubbleShell, { testID: 'b', ...props } as any, React.createElement('Text', null, 'hi')));
+    const flat = (tree: any) => Object.assign({}, ...[byId(tree, 'b')[0].props.style].flat(3).filter(Boolean));
+
+    it('has a readable palette for every shop skin and every tint, in both themes', () => {
+        // WCAG AA for body text: 4.5:1 between the prose color and the surface it sits on.
+        const lum = (hex: string) => {
+            const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        const ratio = (a: string, b: string) => { const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05); };
+        const rgbHex = (rgb: string) => `#${rgb.split(',').map((n) => Number(n).toString(16).padStart(2, '0')).join('')}`;
+        expect(Object.keys(BUBBLE_THEME_PALETTES).sort()).toEqual([...VECTOR_SHOP_BUBBLE_IDS].sort());
+        expect(Object.keys(ILLUSTRATED_BUBBLE_PALETTES).sort()).toEqual([...ILLUSTRATED_SHOP_BUBBLE_IDS].sort());
+        expect([...SHOP_BUBBLE_IDS].sort()).toEqual([...ILLUSTRATED_SHOP_BUBBLE_IDS, ...VECTOR_SHOP_BUBBLE_IDS].sort());
+        for (const [id, schemes] of Object.entries(ILLUSTRATED_BUBBLE_PALETTES)) for (const scheme of ['light', 'dark'] as const) {
+            expect(ratio(schemes[scheme].proseText, schemes[scheme].bg), `${id} ${scheme} text`).toBeGreaterThanOrEqual(4.5);
+            expect(ratio(schemes[scheme].proseAccent, schemes[scheme].bg), `${id} ${scheme} link`).toBeGreaterThanOrEqual(4.5);
+        }
+        for (const [id, schemes] of Object.entries(BUBBLE_THEME_PALETTES)) for (const scheme of ['light', 'dark'] as const) {
+            expect(ratio(schemes[scheme].proseText, schemes[scheme].bg), `${id} ${scheme} text`).toBeGreaterThanOrEqual(4.5);
+            expect(ratio(schemes[scheme].proseAccent, schemes[scheme].bg), `${id} ${scheme} link`).toBeGreaterThanOrEqual(4.5);
+        }
+        for (const [id, schemes] of Object.entries(BUBBLE_TINT_PALETTES)) for (const scheme of ['light', 'dark'] as const) {
+            expect(ratio(schemes[scheme].proseText, rgbHex(schemes[scheme].scrimRgb)), `${id} ${scheme} text`).toBeGreaterThanOrEqual(4.5);
+            expect(ratio(schemes[scheme].proseAccent, rgbHex(schemes[scheme].scrimRgb)), `${id} ${scheme} link`).toBeGreaterThanOrEqual(4.5);
+        }
+    });
+
+    it.each([
+        'bubble:shop_stretch_orange_cat',
+        'bubble:shop_stretch_siamese_cat',
+        'bubble:shop_stretch_grey_tabby_cat',
+        'bubble:shop_stretch_cream_orange_cat',
+        'bubble:shop_stretch_tuxedo_cat',
+    ] as const)('stretches %s as a true nine-slice border image around the text', (bubbleId) => {
+        const spec = ILLUSTRATED_BUBBLE_SPECS[bubbleId];
+        if (spec.kind !== 'nine-slice') throw new Error('expected a nine-slice bubble');
+        for (const compact of [false, true]) {
+            // The caller's outline must lose: a radius, border or clip would cut the cat.
+            const tree = shell({ bubble: { bubbleId }, compact, style: { borderRadius: 16, borderWidth: 1, overflow: 'hidden', paddingHorizontal: 14, paddingVertical: 9 } });
+            const style = flat(tree);
+            const w = nineSliceWidths(spec, compact);
+            expect(style).toMatchObject({
+                borderStyle: 'solid', borderTopWidth: w.top, borderRightWidth: w.right, borderBottomWidth: w.bottom, borderLeftWidth: w.left,
+                borderImageSlice: `${spec.slices.top} ${spec.slices.right} ${spec.slices.bottom} ${spec.slices.left} fill`,
+                borderImageWidth: `${w.top}px ${w.right}px ${w.bottom}px ${w.left}px`,
+                borderImageRepeat: 'stretch', backgroundColor: 'transparent', borderRadius: 0, overflow: 'visible', paddingHorizontal: 0, paddingVertical: 0,
+                minWidth: compact ? spec.compactMinWidth : spec.minWidth,
+            });
+            expect(style.borderImageSource).toMatch(/^url\(".+"\)$/);
+            const margin = compact ? spec.compactTextMargin : spec.textMargin;
+            const inner = byId(tree, 'b')[0].children[0];
+            expect(inner.props.style).toEqual({ marginTop: margin.top, marginRight: margin.right, marginBottom: margin.bottom, marginLeft: margin.left });
+            expect(byId(tree, 'b')[0].props.dataSet.yulorBubble).toBe(bubbleId);
+        }
+        // The dark theme has its own artwork.
+        const dark = flat(shell({ bubble: { bubbleId }, forceScheme: 'dark' })).borderImageSource;
+        expect(dark).not.toBe(flat(shell({ bubble: { bubbleId }, forceScheme: 'light' })).borderImageSource);
+    });
+
+    it('frames the rival cats bubble with four corner stickers that sit outside the card and take no touches', () => {
+        const bubbleId = 'bubble:shop_rival_cats';
+        const spec = ILLUSTRATED_BUBBLE_SPECS[bubbleId];
+        if (spec.kind !== 'four-corner') throw new Error('expected a four-corner bubble');
+        for (const compact of [false, true]) {
+            const tree = shell({ bubble: { bubbleId }, compact, style: { borderRadius: 16, overflow: 'hidden' } });
+            const colors = ILLUSTRATED_BUBBLE_PALETTES[bubbleId].light;
+            expect(flat(tree)).toMatchObject({ backgroundColor: colors.bg, borderColor: colors.border, overflow: 'visible', borderRadius: compact ? spec.compactBorderRadius : spec.borderRadius });
+            const margin = compact ? spec.compactOuterMargin : spec.outerMargin;
+            expect(Object.assign({}, ...byId(tree, 'b-outer')[0].props.style)).toMatchObject({ overflow: 'visible', marginTop: margin.top, marginRight: margin.right, marginBottom: margin.bottom, marginLeft: margin.left });
+            const stickers = tree.root.findAllByType('Image');
+            expect(stickers).toHaveLength(4);
+            for (const sticker of stickers) {
+                expect(sticker.props.style).toMatchObject({ position: 'absolute', zIndex: 4, pointerEvents: 'none' });
+                expect(sticker.props.resizeMode).toBe('contain');
+            }
+            expect(stickers.map((n: any) => n.props.style.width)).toEqual((['tl', 'tr', 'bl', 'br'] as const).map((key) => (compact ? spec.corners[key].compactSize : spec.corners[key].size)));
+        }
+        // A sticker that fails to load disappears and leaves the card.
+        const tree = shell({ bubble: { bubbleId } });
+        act(() => { tree.root.findAllByType('Image')[0].props.onError(); });
+        expect(tree.root.findAllByType('Image')).toHaveLength(3);
+    });
+
+    it('gives illustrated bubbles their own ink, since the artwork is light in both themes', () => {
+        for (const bubbleId of ILLUSTRATED_SHOP_BUBBLE_IDS) for (const forceScheme of ['light', 'dark'] as const) {
+            expect(byId(shell({ bubble: { bubbleId }, forceScheme }), 'b')[0].props.dataSet).toMatchObject({ yulorBubble: bubbleId, yulorBubbleInk: 'true' });
+        }
+        expect(byId(shell({ bubble: { bubbleId: 'bubble:shop_aurora_glass' } }), 'b')[0].props.dataSet.yulorBubbleInk).toBeUndefined();
+        expect(byId(shell({ baseTheme: 'blue' }), 'b')[0].props.dataSet.yulorBubbleInk).toBeUndefined();
+        // Body text takes the bubble's text color and links its accent; a link is never swept up as body text.
+        expect(BUBBLE_INK_CSS).toContain('color: var(--lmc-prose-text) !important');
+        expect(BUBBLE_INK_CSS).toContain('color: var(--lmc-prose-accent) !important');
+        expect(BUBBLE_INK_CSS).toContain(':not([data-lmc-link="true"])');
+    });
+
+    it('draws a built-in skin with its gradient and a corner ornament that takes no touches', () => {
+        for (const bubbleId of VECTOR_SHOP_BUBBLE_IDS) {
+            const tree = shell({ bubble: { bubbleId } });
+            const colors = BUBBLE_THEME_PALETTES[bubbleId].light;
+            expect(flat(tree), bubbleId).toMatchObject({ backgroundColor: colors.bg, borderColor: colors.border, backgroundImage: colors.gradient });
+            expect(tree.root.findByType('svg').parent.props.pointerEvents, bubbleId).toBe('none');
+            expect(byId(tree, 'b')[0].props.dataSet.yulorBubble).toBe(bubbleId);
+        }
+        expect(flat(shell({ bubble: { bubbleId: 'bubble:shop_cyber_grid' }, forceScheme: 'dark' })).backgroundColor).toBe(BUBBLE_THEME_PALETTES['bubble:shop_cyber_grid'].dark.bg);
+    });
+
+    it('covers uploaded artwork with a clamped scrim and hides a sticker that fails', () => {
+        const tree = shell({ bubble: { bubbleId: 'bubble:member_custom', assetUrl: '/bg.png', stickerAssetUrl: '/st.png', tint: 'rose', scrim: 0.2 } });
+        const images = () => tree.root.findAllByType('Image');
+        expect(images().map((n: any) => [n.props.source.uri, n.props.resizeMode])).toEqual([['blob:/bg.png', 'cover'], ['blob:/st.png', 'contain']]);
+        expect(byId(tree, 'b-scrim')[0].props.style.backgroundColor).toBe(`rgba(${BUBBLE_TINT_PALETTES.rose.light.scrimRgb}, 0.45)`);
+        expect(flat(tree).borderColor).toBe(BUBBLE_TINT_PALETTES.rose.light.border);
+        act(() => images()[1].props.onError());
+        expect(images()).toHaveLength(1);
+        expect([clampBubbleScrim(2), clampBubbleScrim(null), clampBubbleScrim(0.6)]).toEqual([0.92, 0.72, 0.6]);
+    });
+
+    it('previews unsaved artwork, and reads a shop upload from its shop item', () => {
+        const preview = shell({ previewOverride: { assetUrl: 'data:bg', stickerUrl: null, tint: 'blue', scrim: 0.8 } });
+        expect(preview.root.findAllByType('Image').map((n: any) => n.props.source.uri)).toEqual(['data:bg']);
+        expect(bubbleMode(null, { tint: 'blue' })).toBe('image');
+        state.shop = { 'bubble:custom_glow': { assetUrl: '/glow.png', bubbleTint: 'amber', bubbleScrim: 0.9 } };
+        const item = shell({ bubble: { bubbleId: 'bubble:custom_glow' } });
+        expect(item.root.findByType('Image').props.source.uri).toBe('blob:/glow.png');
+        expect(byId(item, 'b-scrim')[0].props.style.backgroundColor).toContain(', 0.9)');
+        state.shop = {};
+    });
+
+    it('draws all ten free base themes, with a stripe for terminal and blur for glass', () => {
+        for (const id of ['gray', 'blue', 'green', 'purple', 'rose', 'sand', 'accent', 'glass', 'terminal', 'paper']) {
+            const tree = shell({ baseTheme: id, accent: 'green' });
+            expect(byId(tree, 'b')[0].props.dataSet.yulorBubble, id).toBe(id);
+            expect(flat(tree).backgroundColor, id).toBeTruthy();
+        }
+        expect(flat(shell({ baseTheme: 'terminal' }))).toMatchObject({ borderLeftWidth: 3, borderRadius: 10 });
+        expect(flat(shell({ baseTheme: 'glass' })).backdropFilter).toBe('blur(14px)');
+        expect(bubbleMode(null)).toBe('base');
+        expect(bubbleMode({ bubbleId: 'bubble:shop_sakura_ink' })).toBe('skin');
+        // Caller data and style survive, and compact drops the shadow.
+        const kept = render(React.createElement(UserMessageBubbleShell, { testID: 'b', baseTheme: 'accent', compact: true, dataSet: { lmcPromptBubble: 'true' }, style: { marginBottom: 4 } } as any));
+        expect(byId(kept, 'b')[0].props.dataSet).toMatchObject({ lmcPromptBubble: 'true', yulorBubble: 'accent' });
+        expect(flat(kept).marginBottom).toBe(4);
+        expect(flat(kept).boxShadow).toBeUndefined();
+    });
+});
+
+describe('custom bubble drafts', () => {
+    const picked = { mimeType: 'image/png' as const, base64: 'AAAA', src: 'data:image/png;base64,AAAA' };
+
+    it('needs a background or a sticker, new or kept', () => {
+        const fresh = bubbleDraftFrom(null);
+        expect(fresh).toMatchObject({ tint: 'auto', scrim: 0.72, keepBackground: true, keepSticker: true });
+        expect(bubbleDraftArt(fresh, null)).toMatchObject({ any: false, changed: false });
+        expect(bubbleDraftArt({ ...fresh, sticker: picked }, null)).toMatchObject({ background: false, sticker: true, any: true, changed: true });
+        const existing = { assetUrl: '/bg.png', stickerAssetUrl: null, tint: 'rose' as const, scrim: 0.6 };
+        const saved = bubbleDraftFrom(existing);
+        expect(bubbleDraftArt(saved, existing)).toMatchObject({ any: true, changed: false });
+        expect(bubbleDraftArt({ ...saved, keepBackground: false }, existing)).toMatchObject({ any: false, changed: true });
+        expect(bubbleDraftArt({ ...saved, scrim: 0.7 }, existing).changed).toBe(true);
+    });
+});
+
+describe('the personal custom bubble card', () => {
+    const honors = (points: number, customBubble: object | null = null, cosmetics: object = {}) => ({
+        highestTierLevel: 2,
+        wallet: { availablePoints: points, earnedPoints: points, spentPoints: 0 },
+        cosmetics: { frameId: 'auto', titleId: null, bannerId: null, bubbleId: null, ...cosmetics },
+        customSlots: { titleCost: 1000, bannerCost: 1000, bubbleCost: 1000, titleMinLen: 2, titleMaxLen: 16, customTitle: null, customBanner: null, customBubble },
+    });
+    const card = (myHonors: object) => {
+        const save = vi.fn().mockResolvedValue(undefined);
+        const run = async (action: () => Promise<unknown>) => { try { await action(); } catch { /* shown by the pane */ } };
+        const tree = render(React.createElement(PersonalCustomShop, { kinds: ['bubble'], myHonors, zh: false, run, save, avatar: { name: 'A' } } as any));
+        return { tree, save, node: (id: string) => byId(tree, id)[0], press: (id: string) => act(async () => { await byId(tree, id)[0].props.onPress(); }) };
+    };
+    const sticker = { mimeType: 'image/png', base64: 'AAAA', src: 'data:image/png;base64,AAAA' };
+
+    beforeEach(() => { spies.buyBubble.mockReset().mockResolvedValue({}); });
+
+    it('buys a sticker-only bubble for 1,000 points after a second confirmation', async () => {
+        spies.picked = sticker;
+        const ui = card(honors(1000));
+        expect(ui.node('personal-custom-bubble-buy').props).toMatchObject({ accessibilityLabel: 'Customize · 1000 pts', disabled: true });
+        await ui.press('personal-custom-bubble-sticker-pick');
+        await ui.press('personal-custom-bubble-tint-rose');
+        await ui.press('personal-custom-bubble-scrim-less');
+        expect(ui.node('personal-custom-bubble-scrim-value').props.children).toBe('67%');
+        await ui.press('personal-custom-bubble-buy');
+        expect(spies.buyBubble).not.toHaveBeenCalled();
+        await ui.press('personal-custom-bubble-confirm-buy');
+        expect(spies.buyBubble).toHaveBeenCalledWith({ stickerImage: { mimeType: 'image/png', base64: 'AAAA' }, keepExistingBackground: true, keepExistingSticker: false, tint: 'rose', scrim: 0.67 });
+    });
+
+    it('keeps or drops saved artwork on replace, and equips for free', async () => {
+        const current = { assetUrl: '/bg.png', stickerAssetUrl: '/st.png', tint: 'blue', scrim: 0.8, updatedAt: 1 };
+        const ui = card(honors(999, current));
+        expect(ui.node('personal-custom-bubble-buy').props).toMatchObject({ accessibilityLabel: '1 pts short', disabled: true });
+        await ui.press('personal-custom-bubble-equip');
+        expect(ui.save).toHaveBeenCalledWith({ bubbleId: 'bubble:member_custom' });
+        const rich = card(honors(2000, current, { bubbleId: 'bubble:member_custom' }));
+        await rich.press('personal-custom-bubble-sticker-keep');
+        expect(rich.node('personal-custom-bubble-buy').props.accessibilityLabel).toBe('Replace · 1000 pts');
+        await rich.press('personal-custom-bubble-buy');
+        await rich.press('personal-custom-bubble-confirm-buy');
+        expect(spies.buyBubble).toHaveBeenCalledWith({ keepExistingBackground: true, keepExistingSticker: false, tint: 'blue', scrim: 0.8 });
+        await rich.press('personal-custom-bubble-equip');
+        expect(rich.save).toHaveBeenCalledWith({ bubbleId: null });
+    });
+});
+
+describe('MemberIdentityChip', () => {
+    it('shows one featured badge and opens the profile card', () => {
+        const tree = render(React.createElement(MemberIdentityChip, { accountId: 'a', name: 'Ann' }));
+        expect(byId(tree, 'honor-badge-pill')).toHaveLength(1);
+        const chip = byId(tree, 'member-identity-chip')[0];
+        const stopPropagation = vi.fn();
+        act(() => chip.props.onPress({ stopPropagation }));
+        expect(stopPropagation).toHaveBeenCalled();
+        expect(spies.show).toHaveBeenCalledWith(expect.objectContaining({ props: { accountId: 'a' } }));
+    });
+
+    it('degrades to plain avatar and name with honors off', () => {
+        state.member = null;
+        state.config = { ...state.config, honorsEnabled: false };
+        const tree = render(React.createElement(MemberIdentityChip, { accountId: 'a', name: 'Ann' }));
+        expect(byId(tree, 'honor-badge-pill')).toHaveLength(0);
+        expect(byId(tree, 'member-identity-chip')[0].type).toBe('View');
+    });
+});
+
+describe('MemberMiniProfileCard', () => {
+    it('cheers once for the week and patches the directory', async () => {
+        spies.cheer.mockResolvedValue({ cheeredByMe: true, cheerCount: 3 });
+        const tree = render(React.createElement(MemberMiniProfileCard, { accountId: 'a', onClose: vi.fn() }));
+        await act(async () => byId(tree, 'member-mini-cheer')[0].props.onPress());
+        expect(spies.cheer).toHaveBeenCalledWith({ targetAccountId: 'a', period: 'all' });
+        expect(spies.patch).toHaveBeenCalledWith('a', true, 3);
+    });
+
+    it('cannot cheer yourself, and hides ladder actions without a leaderboard', () => {
+        state.viewerId = 'a';
+        const own = render(React.createElement(MemberMiniProfileCard, { accountId: 'a', onClose: vi.fn() }));
+        expect(byId(own, 'member-mini-cheer')[0].props.disabled).toBe(true);
+        state.config = { ...state.config, leaderboardEnabled: false };
+        const off = render(React.createElement(MemberMiniProfileCard, { accountId: 'a', onClose: vi.fn() }));
+        expect(byId(off, 'member-mini-cheer')).toHaveLength(0);
+        expect(byId(off, 'member-mini-ladder')).toHaveLength(0);
+    });
+});
+
+describe('ProfileHonorBlock', () => {
+    it('opens the shop or wardrobe in place on your own profile only', () => {
+        const open = vi.fn();
+        const mine = render(React.createElement(ProfileHonorBlock, { accountId: 'a', isMe: true, compact: false, onOpenCommunity: open }));
+        act(() => byId(mine, 'leaderboard-honor-shop')[0].props.onPress());
+        act(() => byId(mine, 'leaderboard-honor-customize')[0].props.onPress());
+        expect(open.mock.calls).toEqual([['shop'], ['wardrobe']]);
+        const other = render(React.createElement(ProfileHonorBlock, { accountId: 'a', isMe: false, compact: false, onOpenCommunity: open }));
+        expect(byId(other, 'leaderboard-honor-shop')).toHaveLength(0);
+        expect(byId(other, 'leaderboard-honor-customize')).toHaveLength(0);
+        state.config = { ...state.config, pointsShopEnabled: false };
+        const noShop = render(React.createElement(ProfileHonorBlock, { accountId: 'a', isMe: true, compact: false, onOpenCommunity: open }));
+        expect(byId(noShop, 'leaderboard-honor-shop')).toHaveLength(0);
+        expect(byId(noShop, 'leaderboard-honor-customize')).toHaveLength(1);
+        state.config = { ...state.config, pointsShopEnabled: true };
+    });
+});
+
+describe('Creative Workshop panels', () => {
+    const made = (id: string, extra: Record<string, unknown> = {}) => ({
+        id: `shop_item:ws_${id}`, kind: 'frame', cost: 300, nameZh: id, nameEn: id, descriptionZh: '', descriptionEn: '', cosmeticId: `shop:custom_frame_ws_${id}`,
+        custom: true, source: 'workshop', reviewStatus: 'published', royaltyRate: 0.2, royaltyPerSale: 60, salesCount: 0, totalRoyaltyPaid: 0, ...extra,
+    });
+    const rules = { royaltyRate: 0.2, pricing: { frame: { cost: 300, royaltyPerSale: 60 }, banner: { cost: 300, royaltyPerSale: 60 }, title: { cost: 300, royaltyPerSale: 60 }, bubble: { cost: 500, royaltyPerSale: 100 } } };
+    const copy = honorCopy(false);
+    const text = (node: any) => [node.props.children].flat().join('');
+
+    beforeEach(() => {
+        workshop.withdraw.mockResolvedValue({ success: true });
+        workshop.review.mockResolvedValue({ success: true });
+        workshop.refresh.mockResolvedValue(null);
+    });
+
+    it('reads the royalty terms from the server rules, and falls back to 20% of 300 and 500', () => {
+        expect(workshopRoyaltyTerms(null)).toEqual({ percent: 20, royalties: [60, 100] });
+        expect(workshopRoyaltyTerms(rules as any)).toEqual({ percent: 20, royalties: [60, 100] });
+        expect(workshopRoyaltyTerms({ ...rules, royaltyRate: 0.25, pricing: { ...rules.pricing, bubble: { cost: 800, royaltyPerSale: 200 } } } as any)).toEqual({ percent: 25, royalties: [60, 200] });
+        expect(workshopTotals([made('a', { salesCount: 3, totalRoyaltyPaid: 180 }), made('b', { salesCount: 1, totalRoyaltyPaid: 100 }), made('c')] as any)).toEqual({ sales: 4, royalty: 280 });
+    });
+
+    describe('My Workshop', () => {
+        const mount = (items: unknown[], extra: Record<string, unknown> = {}) => {
+            const run = vi.fn(async (action: () => Promise<unknown>) => { await action(); });
+            const myHonors = { highestTierLevel: 2, wallet: { earnedPoints: 500, spentPoints: 0, availablePoints: 500, royaltyPoints: 220 }, myWorkshopItems: items, workshopRules: rules, ...extra };
+            const tree = render(React.createElement(MyWorkshopPanel, { myHonors, copy, zh: false, run, avatar: { name: 'A' } } as any));
+            return { tree, run };
+        };
+
+        it('explains how to submit, and totals royalties and sales', () => {
+            const { tree } = mount([made('fox', { salesCount: 3, totalRoyaltyPaid: 180 }), made('owl', { salesCount: 1, totalRoyaltyPaid: 60 })]);
+            const guide = text(byId(tree, 'community-my-workshop-guide')[0]);
+            expect(guide).toContain('Ask Yulor in chat');
+            expect(guide).toContain('20%');
+            expect(guide).toContain('60 / 100 pts');
+            expect(guide).toContain('no effect on leaderboard rank');
+            // The wallet is the ledger for royalties; sales are summed from the items.
+            expect(text(byId(tree, 'community-my-workshop-royalty')[0])).toBe('220');
+            expect(text(byId(tree, 'community-my-workshop-sales')[0])).toBe('4');
+            expect(tree.root.findAllByType('MemberFramedAvatar').length).toBeGreaterThan(0);
+        });
+
+        it('shows each submission with its review state, the rejection reason, and sales once published', () => {
+            const { tree } = mount([
+                made('fox', { salesCount: 3, totalRoyaltyPaid: 180 }),
+                made('owl', { reviewStatus: 'pending' }),
+                made('bat', { reviewStatus: 'rejected', rejectionNote: 'Too close to a brand logo' }),
+            ]);
+            const status = (id: string) => byId(tree, `community-my-workshop-status-shop_item:ws_${id}`)[0].props;
+            expect(status('fox')).toMatchObject({ tone: 'success', label: 'Published' });
+            expect(status('owl')).toMatchObject({ tone: 'warning', label: 'In review' });
+            expect(status('bat')).toMatchObject({ tone: 'danger', label: 'Rejected' });
+            expect(text(byId(tree, 'community-my-workshop-note-shop_item:ws_bat')[0])).toBe('Reason: Too close to a brand logo');
+            expect(byId(tree, 'community-my-workshop-note-shop_item:ws_fox')).toHaveLength(0);
+            const row = (id: string) => byId(tree, `community-my-workshop-shop_item:ws_${id}`)[0].findAllByType('Text').map(text).join(' | ');
+            expect(row('fox')).toContain('3 sold · +180 royalties');
+            expect(row('owl')).not.toContain('sold');
+            expect(byId(tree, 'community-my-workshop-empty')).toHaveLength(0);
+            expect(text(byId(mount([]).tree, 'community-my-workshop-empty')[0])).toBe('No submissions yet.');
+        });
+
+        it('asks twice before withdrawing, then withdraws and refreshes', async () => {
+            const { tree, run } = mount([made('fox'), made('owl', { reviewStatus: 'pending' })]);
+            const button = (id: string) => byId(tree, `community-my-workshop-withdraw-shop_item:ws_${id}`)[0];
+            expect(button('fox').props.label).toBe('Unlist');
+            expect(button('owl').props.label).toBe('Withdraw');
+            await act(async () => button('owl').props.onPress());
+            expect(button('owl').props).toMatchObject({ label: 'Confirm withdraw', variant: 'danger' });
+            expect(workshop.withdraw).not.toHaveBeenCalled();
+            // Backing out leaves the submission alone.
+            act(() => byId(tree, 'community-my-workshop-keep-shop_item:ws_owl')[0].props.onPress());
+            expect(button('owl').props.label).toBe('Withdraw');
+            await act(async () => button('fox').props.onPress());
+            expect(button('fox').props.label).toBe('Confirm unlist');
+            await act(async () => button('fox').props.onPress());
+            expect(run).toHaveBeenCalledTimes(1);
+            expect(workshop.withdraw).toHaveBeenCalledWith('shop_item:ws_fox');
+            expect(workshop.refresh).toHaveBeenCalledTimes(1);
+            expect(workshop.withdraw.mock.invocationCallOrder[0]).toBeLessThan(workshop.refresh.mock.invocationCallOrder[0]);
+        });
+    });
+
+    describe('admin review queue', () => {
+        const mount = (items: unknown[], busy = false) => {
+            const run = vi.fn(async (action: () => Promise<unknown>) => { await action(); return true; });
+            const tree = render(React.createElement(WorkshopReviewQueue, { items, busy, run, copy, zh: false, avatar: { name: 'A' } } as any));
+            return { tree, run };
+        };
+        const pending = [
+            made('fox', { reviewStatus: 'pending', creatorName: 'Mika', creatorDepartment: 'Design' }),
+            made('glow', { reviewStatus: 'pending', kind: 'bubble', cost: 500, royaltyPerSale: 100, cosmeticId: 'bubble:custom_ws_glow', creatorName: null }),
+        ];
+
+        it('counts what is waiting, and stays calm when nothing is', () => {
+            const empty = mount([]).tree;
+            expect(empty.root.findAllByType('Text').map(text)).toEqual(['Workshop review queue (0)', 'No submissions are waiting for review.']);
+            const { tree } = mount(pending);
+            expect(tree.root.findAllByType('Text').map(text)[0]).toBe('Workshop review queue (2)');
+            expect(byId(tree, 'workshop-review-empty')).toHaveLength(0);
+        });
+
+        it('shows the author, the fixed price and the creator royalty beside a live preview', () => {
+            const { tree } = mount([
+                made('fox', { reviewStatus: 'pending', creatorName: 'Mika', creatorDepartment: 'Design', descriptionEn: 'Pixel ears frame', assetUrl: '/v1/lmc/honors/assets/a1.png', frameScale: 1.42, frameOffsetY: -0.04 }),
+                made('glow', { reviewStatus: 'pending', kind: 'bubble', cost: 500, royaltyPerSale: 100, cosmeticId: 'bubble:custom_ws_glow', creatorName: null, assetUrl: '/v1/lmc/honors/assets/bg.png', stickerAssetUrl: '/v1/lmc/honors/assets/st.png', bubbleTint: 'blue', bubbleScrim: 0.7 }),
+                made('sky', { reviewStatus: 'pending', kind: 'banner', cost: 300, royaltyPerSale: 60, cosmeticId: 'banner:custom_ws_sky', creatorName: 'Lin', assetUrl: '/v1/lmc/honors/assets/bn.png' }),
+            ]);
+            expect(text(byId(tree, 'workshop-review-author-shop_item:ws_fox')[0])).toBe('Mika · Design');
+            expect(text(byId(tree, 'workshop-review-pricing-shop_item:ws_fox')[0])).toBe('Avatar frame · 300 pts · creator royalty +60');
+            expect(text(byId(tree, 'workshop-review-desc-shop_item:ws_fox')[0])).toBe('Pixel ears frame');
+            expect(text(byId(tree, 'workshop-review-params-shop_item:ws_fox')[0])).toBe('Scale 1.42× · Offset -0.04');
+            expect(text(byId(tree, 'workshop-review-author-shop_item:ws_glow')[0])).toBe('Member submission');
+            expect(text(byId(tree, 'workshop-review-pricing-shop_item:ws_glow')[0])).toBe('Chat bubble · 500 pts · creator royalty +100');
+            expect(text(byId(tree, 'workshop-review-params-shop_item:ws_glow')[0])).toBe('Tint blue · Scrim 70%');
+            // Frame renders 3 worn sizes + raw zoom tile; bubble renders Light + Dark + raw bg & sticker zoom tiles; banner renders full-width 15:4 + zoom.
+            const foxAvatars = byId(tree, 'workshop-review-shop_item:ws_fox')[0].findAllByType('MemberFramedAvatar');
+            expect(foxAvatars).toHaveLength(3);
+            expect(foxAvatars[0].props.frameId).toBe('shop:custom_frame_ws_fox');
+            expect(byId(tree, 'shop-bubble-preview')).toHaveLength(1);
+            expect(byId(tree, 'workshop-review-bubble-dark-shop_item:ws_glow')).toHaveLength(1);
+            expect(byId(tree, 'workshop-review-raw-bg-shop_item:ws_glow')).toHaveLength(1);
+            expect(byId(tree, 'workshop-review-raw-sticker-shop_item:ws_glow')).toHaveLength(1);
+            expect(byId(tree, 'workshop-review-banner-shop_item:ws_sky')).toHaveLength(1);
+            // Tapping raw banner opens full-resolution lightbox with resolved blob URL.
+            act(() => byId(tree, 'workshop-review-zoom-banner-shop_item:ws_sky')[0].props.onPress());
+            expect(spies.zoomImage).toHaveBeenCalledWith('blob:/v1/lmc/honors/assets/bn.png', 'sky');
+        });
+
+        it('approves in one press', async () => {
+            const { tree, run } = mount(pending);
+            await act(async () => byId(tree, 'workshop-approve-shop_item:ws_fox')[0].props.onPress());
+            expect(run).toHaveBeenCalledTimes(1);
+            expect(workshop.review).toHaveBeenCalledWith('shop_item:ws_fox', { decision: 'approve' });
+        });
+
+        it('rejects in two steps, with a reason when one is given', async () => {
+            const { tree } = mount(pending);
+            const reject = (id: string) => byId(tree, `workshop-reject-shop_item:ws_${id}`)[0];
+            act(() => reject('fox').props.onPress());
+            expect(workshop.review).not.toHaveBeenCalled();
+            expect(reject('fox').props).toMatchObject({ label: 'Confirm reject', variant: 'danger' });
+            // While deciding on a rejection the approve button steps aside.
+            expect(byId(tree, 'workshop-approve-shop_item:ws_fox')).toHaveLength(0);
+            const note = tree.root.findAll((n: any) => n.type === 'TextInput' && n.props.testID === 'workshop-review-note-shop_item:ws_fox')[0];
+            expect(note.props.placeholder).toBe('Reason (optional)');
+            act(() => note.props.onChangeText('  Too close to a brand logo  '));
+            await act(async () => reject('fox').props.onPress());
+            expect(workshop.review).toHaveBeenCalledWith('shop_item:ws_fox', { decision: 'reject', note: 'Too close to a brand logo' });
+
+            // No reason is fine, and cancelling sends nothing.
+            act(() => reject('glow').props.onPress());
+            act(() => byId(tree, 'workshop-reject-cancel-shop_item:ws_glow')[0].props.onPress());
+            expect(workshop.review).toHaveBeenCalledTimes(1);
+            act(() => reject('glow').props.onPress());
+            await act(async () => reject('glow').props.onPress());
+            expect(workshop.review).toHaveBeenLastCalledWith('shop_item:ws_glow', { decision: 'reject' });
+        });
+
+        it('locks every decision while another admin action runs', () => {
+            const { tree } = mount(pending, true);
+            expect(byId(tree, 'workshop-approve-shop_item:ws_fox')[0].props.disabled).toBe(true);
+            expect(byId(tree, 'workshop-reject-shop_item:ws_fox')[0].props.disabled).toBe(true);
+        });
+    });
+});

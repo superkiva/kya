@@ -1,0 +1,407 @@
+/* Disable overscroll bounce / pull-to-refresh on the whole page.
+   Prevents scroll-chaining from inner scrollable elements to the body. */
+html, body {
+    overscroll-behavior: none;
+    background-color: var(--colors-surface, #ffffff);
+    /* Stop Safari faux-bolding the already-bold IBMPlexSans-SemiBold family. */
+    font-synthesis: none;
+}
+
+/* Grayscale smoothing suits Retina-class screens. A Windows screen at 100-150%
+   keeps ClearType, which is what makes small text sharp there. */
+@media (min-resolution: 2dppx) {
+    html, body {
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+    }
+}
+
+/* Let the browser grow the input. The mirror is the no-measurement fallback
+   for engines without field-sizing; both paths share exact text metrics. */
+.lmc-auto-textarea {
+    display: grid;
+    position: relative;
+    width: 100%;
+    min-width: 0;
+}
+.lmc-auto-textarea > textarea,
+.lmc-auto-textarea > .lmc-textarea-mirror {
+    grid-area: 1 / 1 / 2 / 2;
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    min-height: var(--lmc-field-min-height);
+    max-height: min(var(--lmc-field-max-height), var(--lmc-composer-max-height, var(--lmc-field-max-height)));
+    margin: 0;
+    padding: var(--lmc-field-padding);
+    font: inherit;
+    line-height: inherit;
+    letter-spacing: inherit;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    border: 0;
+}
+.lmc-auto-textarea > textarea {
+    outline: none;
+    resize: none;
+    background: transparent;
+    scrollbar-width: none;
+    overflow-y: auto;
+}
+.lmc-textarea-mirror { visibility: hidden; overflow: hidden; pointer-events: none; }
+.lmc-auto-textarea[data-native-sizing="true"] > .lmc-textarea-mirror { display: none; }
+.lmc-auto-textarea[data-native-sizing="true"] > textarea { field-sizing: content; }
+
+/* Feather the transcript underneath the status row with a pure gradient veil
+   (zero backdrop-filter readback over the updating chat transcript). */
+[data-lmc-composer-fade]::before {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    height: min(100%, 84px);
+    pointer-events: none;
+    background: linear-gradient(
+        to bottom,
+        transparent 0%,
+        color-mix(in srgb, var(--colors-surface, #ffffff) 78%, transparent) 62%,
+        var(--colors-surface, #ffffff) 100%
+    );
+}
+
+/* Blur the workspace itself. The sibling modal portal scrolls independently
+   and never needs to sample the page through its backdrop. */
+html[data-lmc-static-modal-open] body > #root {
+    filter: blur(5px);
+    pointer-events: none;
+}
+
+/* Terminate scroll chaining at the viewport shell. Nested scrollers can
+   still hand off to their own dialog's outer scroller. */
+[data-lmc-static-modal] {
+    overscroll-behavior: none;
+}
+
+html[data-lmc-static-modal-open] body [data-lmc-composer-fade]::before,
+html[data-lmc-static-modal-open] body :is([data-lmc-chat-backdrop], [data-lmc-session-header]) {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+}
+
+html.lmc-app-shell {
+    overflow: hidden;
+}
+
+html.lmc-app-shell body {
+    /* Browser chrome/rotation size the page. Keyboard occlusion belongs only
+       to the composer, never to a second body-height/top correction. */
+    width: calc(var(--lmc-layout-width, 100vw) / var(--lmc-app-zoom, 1));
+    height: calc(100vh / var(--lmc-app-zoom, 1));
+    height: calc(100dvh / var(--lmc-app-zoom, 1));
+    transform-origin: top left;
+}
+
+@supports (zoom: 1) {
+    html.lmc-app-zoomed body {
+        zoom: var(--lmc-app-zoom);
+    }
+}
+
+@supports not (zoom: 1) {
+    html.lmc-app-zoomed body {
+        transform: scale(var(--lmc-app-zoom));
+    }
+}
+
+/* Scrollbars: a slim rounded thumb in the theme's own tint, drawn only while
+   its scroller is hovered or moving (data-lmc-scrolling, set by
+   utils/scrollActivity). The bar keeps its 6px lane either way, so revealing it
+   never moves content, and the track ends 8px short of both ends so a 16-24px
+   dialog corner never cuts the thumb. */
+::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+
+::-webkit-scrollbar-track {
+    background: transparent;
+    margin-block: 8px;
+    margin-inline: 8px;
+}
+
+/* A dialog's own corner cuts deeper than 8px into a bar that reaches its floor. */
+[data-lmc-dialog="true"] ::-webkit-scrollbar-track {
+    margin-block-end: 14px;
+}
+
+::-webkit-scrollbar-corner {
+    background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+    background: transparent;
+    border-radius: 999px;
+}
+
+/* Chromium repaints a scrollbar on hover only when the scroller's own style
+   changed too. This property is that change; it is registered as not inherited,
+   so moving the pointer never restyles the subtree. */
+@property --lmc-scrollbar-live {
+    syntax: "<number>";
+    inherits: false;
+    initial-value: 0;
+}
+
+:hover,
+[data-lmc-scrolling="true"] {
+    --lmc-scrollbar-live: 1;
+}
+
+:hover::-webkit-scrollbar-thumb,
+[data-lmc-scrolling="true"]::-webkit-scrollbar-thumb {
+    background: var(--lmc-scrollbar-thumb, rgba(150, 150, 150, 0.4));
+}
+
+/* Same specificity as the reveal above, so it has to stay below it. */
+::-webkit-scrollbar-thumb:hover {
+    background: var(--lmc-scrollbar-thumb-hover, rgba(150, 150, 150, 0.64));
+}
+
+/* Firefox only. Chromium 121+ drops the rules above as soon as either standard
+   property applies, which gave Windows its square, space-taking system bars.
+   (scrollbar-gutter is safe: it only reserves the lane.) */
+@supports not selector(::-webkit-scrollbar) {
+    * {
+        scrollbar-width: thin;
+        scrollbar-color: transparent transparent;
+    }
+
+    :hover,
+    [data-lmc-scrolling="true"] {
+        scrollbar-color: var(--lmc-scrollbar-thumb, rgba(150, 150, 150, 0.4)) transparent;
+    }
+}
+
+/* Text gleam (ShimmerBand): a soft window slides one way while the copy inside
+   slides back, so glyphs stay put and only the light moves. Transforms only;
+   both layers must share one duration and easing or the copy drifts. */
+@keyframes lmc-shimmer-title-band {
+    0% { transform: translate3d(-100%, 0, 0); }
+    72%, 100% { transform: translate3d(100%, 0, 0); }
+}
+@keyframes lmc-shimmer-title-copy {
+    0% { transform: translate3d(100%, 0, 0); }
+    72%, 100% { transform: translate3d(-100%, 0, 0); }
+}
+@keyframes lmc-shimmer-worker-band {
+    0%, 56% { transform: translate3d(-104%, 0, 0); }
+    100% { transform: translate3d(104%, 0, 0); }
+}
+@keyframes lmc-shimmer-worker-copy {
+    0%, 56% { transform: translate3d(104%, 0, 0); }
+    100% { transform: translate3d(-104%, 0, 0); }
+}
+[data-lmc-shimmer],
+[data-lmc-shimmer-band] {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+    user-select: none;
+}
+[data-lmc-shimmer-band] { will-change: transform; }
+[data-lmc-shimmer-copy] { will-change: transform; }
+[data-lmc-shimmer-copy]::after { content: attr(data-lmc-shimmer-copy); }
+[data-lmc-shimmer-band="title"] {
+    -webkit-mask: linear-gradient(110deg, transparent 5%, #000 50%, transparent 95%);
+    mask: linear-gradient(110deg, transparent 5%, #000 50%, transparent 95%);
+    animation: lmc-shimmer-title-band 2350ms linear infinite;
+}
+[data-lmc-shimmer-band="title"] > [data-lmc-shimmer-copy] { animation: lmc-shimmer-title-copy 2350ms linear infinite; }
+/* Slow, low-contrast gleam with a long rest between passes. */
+[data-lmc-shimmer-band="worker"] {
+    -webkit-mask: linear-gradient(90deg, transparent 24%, #000 50%, transparent 76%);
+    mask: linear-gradient(90deg, transparent 24%, #000 50%, transparent 76%);
+    animation: lmc-shimmer-worker-band 5.4s ease-in-out infinite;
+}
+[data-lmc-shimmer-band="worker"] > [data-lmc-shimmer-copy] {
+    color: #BBC3CD;
+    animation: lmc-shimmer-worker-copy 5.4s ease-in-out infinite;
+}
+html.dark [data-lmc-shimmer-band="worker"] > [data-lmc-shimmer-copy] { color: #666C77; }
+@media (prefers-color-scheme: dark) {
+    html:not(.light) [data-lmc-shimmer-band="worker"] > [data-lmc-shimmer-copy] { color: #666C77; }
+}
+html[data-lmc-motion="gentle"] [data-lmc-shimmer-band],
+html[data-lmc-motion="off"] [data-lmc-shimmer-band] { display: none; }
+@media (prefers-reduced-motion: reduce) {
+    [data-lmc-shimmer-band] { display: none; }
+}
+
+/* CJK opening brackets ship with half a character of leading space, which makes
+   a column of titles look ragged when only some of them start with one. Chrome
+   trims that space at the start of a line; browsers without support are
+   unaffected. */
+:root {
+    text-spacing-trim: trim-start;
+}
+
+/* Personalization: transform/opacity only, never animate chat width or height. */
+@keyframes lmc-message-in {
+    from { opacity: 0; transform: translateY(var(--lmc-motion-distance, 8px)); }
+    to { opacity: 1; transform: translateY(0); }
+}
+@keyframes lmc-user-bubble-launch {
+    from { opacity: 0; transform: translate3d(0, 12px, 0) scale(.97); }
+    to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes lmc-stream-block-reveal {
+    from { opacity: 0; transform: translate3d(0, 3px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes lmc-wave-dot {
+    0%, 60%, 100% { transform: translate3d(0, 0, 0); opacity: 0.34; }
+    30% { transform: translate3d(0, -3.5px, 0); opacity: 0.92; }
+}
+html[data-lmc-motion="full"] [data-lmc-message="user"] {
+    animation: lmc-user-bubble-launch 230ms cubic-bezier(.22, 1.18, .36, 1) both;
+}
+html[data-lmc-motion="full"] [data-lmc-message]:not([data-lmc-message="user"]),
+html[data-lmc-motion="gentle"] [data-lmc-message] {
+    animation: lmc-message-in var(--lmc-motion-duration, 220ms) ease-out;
+}
+html[data-lmc-motion="full"] [data-lmc-agent-stream="true"] > div > * {
+    animation: lmc-stream-block-reveal 260ms cubic-bezier(.16, 1, .3, 1) both;
+}
+[data-lmc-wave-dot="1"] { animation: lmc-wave-dot 1.25s ease-in-out infinite 0ms; }
+[data-lmc-wave-dot="2"] { animation: lmc-wave-dot 1.25s ease-in-out infinite 160ms; }
+[data-lmc-wave-dot="3"] { animation: lmc-wave-dot 1.25s ease-in-out infinite 320ms; }
+
+/* Ambient soft radial mist behind New Session empty canvas (light & dark).
+   The orbs sit well inside the canvas with long multi-stop decay, and the left edge is feathered
+   by a mask so alpha is exactly 0 at x=0: no hard vertical seam against the sidebar. */
+[data-yulor-ambient-mist="true"] {
+    background:
+        radial-gradient(44% 44% at 32% 70%, rgba(99, 138, 255, 0.095) 0%, rgba(99, 138, 255, 0.062) 28%, rgba(99, 138, 255, 0.028) 52%, rgba(99, 138, 255, 0.008) 66%, transparent 76%),
+        radial-gradient(48% 44% at 78% 76%, rgba(52, 211, 153, 0.075) 0%, rgba(52, 211, 153, 0.048) 30%, rgba(52, 211, 153, 0.02) 54%, rgba(52, 211, 153, 0.006) 66%, transparent 76%),
+        radial-gradient(46% 40% at 55% 24%, rgba(167, 139, 250, 0.065) 0%, rgba(167, 139, 250, 0.042) 30%, rgba(167, 139, 250, 0.018) 54%, rgba(167, 139, 250, 0.005) 66%, transparent 76%);
+    -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.16) 4%, rgba(0, 0, 0, 0.58) 10%, #000 20%, #000 100%);
+    mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.16) 4%, rgba(0, 0, 0, 0.58) 10%, #000 20%, #000 100%);
+}
+html.dark [data-yulor-ambient-mist="true"] {
+    background:
+        radial-gradient(44% 44% at 32% 70%, rgba(96, 136, 255, 0.115) 0%, rgba(96, 136, 255, 0.075) 28%, rgba(96, 136, 255, 0.034) 52%, rgba(96, 136, 255, 0.01) 66%, transparent 76%),
+        radial-gradient(48% 44% at 78% 76%, rgba(45, 212, 191, 0.065) 0%, rgba(45, 212, 191, 0.042) 30%, rgba(45, 212, 191, 0.018) 54%, rgba(45, 212, 191, 0.005) 66%, transparent 76%),
+        radial-gradient(46% 40% at 55% 24%, rgba(139, 92, 246, 0.085) 0%, rgba(139, 92, 246, 0.055) 30%, rgba(139, 92, 246, 0.024) 54%, rgba(139, 92, 246, 0.007) 66%, transparent 76%);
+}
+@media (prefers-color-scheme: dark) {
+    html:not(.light) [data-yulor-ambient-mist="true"] {
+        background:
+            radial-gradient(44% 44% at 32% 70%, rgba(96, 136, 255, 0.115) 0%, rgba(96, 136, 255, 0.075) 28%, rgba(96, 136, 255, 0.034) 52%, rgba(96, 136, 255, 0.01) 66%, transparent 76%),
+            radial-gradient(48% 44% at 78% 76%, rgba(45, 212, 191, 0.065) 0%, rgba(45, 212, 191, 0.042) 30%, rgba(45, 212, 191, 0.018) 54%, rgba(45, 212, 191, 0.005) 66%, transparent 76%),
+            radial-gradient(46% 40% at 55% 24%, rgba(139, 92, 246, 0.085) 0%, rgba(139, 92, 246, 0.055) 30%, rgba(139, 92, 246, 0.024) 54%, rgba(139, 92, 246, 0.007) 66%, transparent 76%);
+        -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.16) 4%, rgba(0, 0, 0, 0.58) 10%, #000 20%, #000 100%);
+        mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.16) 4%, rgba(0, 0, 0, 0.58) 10%, #000 20%, #000 100%);
+    }
+}
+
+html[data-lmc-motion="off"] [data-lmc-message],
+html[data-lmc-motion="off"] [data-lmc-agent-stream="true"] > div > *,
+html[data-lmc-motion="off"] [data-lmc-wave-dot] {
+    animation: none !important;
+}
+html[data-lmc-motion="off"] [data-lmc-resource-window] { transition: none !important; }
+@media (prefers-reduced-motion: reduce) {
+    [data-lmc-message],
+    [data-lmc-agent-stream="true"] > div > *,
+    [data-lmc-wave-dot] { animation: none !important; }
+}
+
+/* iPadOS trackpad two-finger tap hit overlay: must remain selectable for
+   WebCore's selectClosestContextualWordOrLinkFromHitTestResult while staying
+   completely invisible (selectstart is preventDefault()ed in JS). */
+[data-lmc-context-hit] {
+    user-select: text !important;
+    -webkit-user-select: text !important;
+    -webkit-touch-callout: none !important;
+    color: transparent !important;
+    -webkit-text-fill-color: transparent !important;
+}
+[data-lmc-context-hit="inert"] {
+    user-select: none !important;
+    -webkit-user-select: none !important;
+}
+[data-lmc-context-hit]::selection {
+    background: transparent !important;
+    color: transparent !important;
+}
+
+/* Compositor-only Web status animations (replace Reanimated JS rAF loops on
+   the main thread while keeping continuous smooth motion). */
+@keyframes lmc-ring-spin {
+    from { transform: rotate(0turn); }
+    to { transform: rotate(1turn); }
+}
+@keyframes lmc-ring-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+}
+@keyframes lmc-dot-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.3; }
+}
+@keyframes lmc-skeleton-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.55; }
+}
+@keyframes lmc-pane-enter {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+[data-lmc-ring-anim="spin"] {
+    animation: lmc-ring-spin 1.2s linear infinite;
+}
+[data-lmc-ring-anim="pulse"] {
+    animation: lmc-ring-pulse 1.8s ease-in-out infinite;
+}
+[data-lmc-dot-pulse="true"] {
+    animation: lmc-dot-pulse 2s ease-in-out infinite;
+}
+[data-lmc-skeleton-pulse="true"] {
+    animation: lmc-skeleton-pulse 1.4s ease-in-out infinite;
+}
+[data-lmc-pane-enter="true"] {
+    animation: lmc-pane-enter 140ms cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+}
+/* Living Desk accepted stamp. */
+@keyframes lmc-worker-stamp {
+    0% { opacity: 0; transform: scale(0.94); }
+    65% { opacity: 1; transform: scale(1.02); }
+    100% { opacity: 1; transform: scale(1); }
+}
+[data-lmc-worker-stamp="true"] {
+    animation: lmc-worker-stamp 260ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+/* Isolate layout/style invalidation per chat row without clipping popovers. */
+[data-lmc-chat-row="true"] {
+    contain: layout style;
+}
+html[data-lmc-motion="off"] :is(
+    [data-lmc-ring-anim],
+    [data-lmc-dot-pulse="true"],
+    [data-lmc-skeleton-pulse="true"],
+    [data-lmc-pane-enter="true"],
+    [data-lmc-worker-stamp="true"]
+) {
+    animation: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+    :is(
+        [data-lmc-ring-anim],
+        [data-lmc-dot-pulse="true"],
+        [data-lmc-skeleton-pulse="true"],
+        [data-lmc-pane-enter="true"],
+        [data-lmc-worker-stamp="true"]
+    ) {
+        animation: none !important;
+    }
+}

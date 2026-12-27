@@ -1,0 +1,1151 @@
+/* Shared first-party interaction feedback. No layout animation or pointer loop. */
+:root {
+    --yulor-interaction-fast: 140ms;
+    --yulor-interaction-settle: 200ms;
+    --yulor-pressure: .975;
+    --yulor-interaction-ease: cubic-bezier(.2, .8, .2, 1);
+    --yulor-focus: #1769e0;
+    --yulor-focus-soft: rgba(23, 105, 224, .14);
+    --yulor-feedback-ink: 16, 24, 40;
+}
+html.dark { --yulor-feedback-ink: 255, 255, 255; }
+@media (prefers-color-scheme: dark) {
+    html:not(.light) { --yulor-feedback-ink: 255, 255, 255; }
+}
+html[data-lmc-motion="gentle"] { --yulor-interaction-fast: 100ms; --yulor-interaction-settle: 140ms; --yulor-pressure: .99; }
+html[data-lmc-motion="off"] { --yulor-interaction-fast: 0ms; --yulor-interaction-settle: 0ms; --yulor-pressure: 1; }
+:where(button, a[href], [role="button"], [role="tab"], [role="menuitem"], [role="switch"]) { position: relative; }
+
+/* The adapter also covers controls without an ARIA role. Native HTML fallbacks
+   cover links and buttons in first-party editors and auxiliary panels. */
+:where([data-yulor-interaction]:not([data-yulor-interaction="none"]), button, a[href], [role="button"], [role="tab"], [role="switch"], [role="menuitem"]) {
+    transition-property: background-color, border-color, color, opacity, outline-color, box-shadow;
+    transition-duration: var(--yulor-interaction-fast);
+    transition-timing-function: var(--yulor-interaction-ease);
+    -webkit-tap-highlight-color: transparent;
+}
+:where([data-yulor-interaction]:not([data-yulor-interaction="none"]), button, a[href], [role="button"], [role="tab"], [role="menuitem"], [role="switch"]):not([data-yulor-interaction="none"])::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background: rgb(var(--yulor-feedback-ink));
+    opacity: 0;
+    transition: opacity var(--yulor-interaction-fast) var(--yulor-interaction-ease);
+}
+/* Rows that run edge to edge have no corner to inherit: their feedback floats
+   just inside the row instead of squaring off a rounded card. */
+[data-yulor-hover="inset"][data-yulor-interaction]::after {
+    inset: 2px;
+    border-radius: 6px;
+}
+@media (hover: hover) and (pointer: fine) {
+    :where([data-yulor-interaction]:not([data-yulor-interaction="none"]), button, a[href], [role="button"], [role="tab"], [role="menuitem"], [role="switch"]):not(:disabled):not([aria-disabled="true"]):not([data-yulor-disabled="true"]):not([data-yulor-interaction="none"]):hover::after { opacity: .065; }
+    :where(button, a[href], [role="button"], [role="tab"], [role="menuitem"], [role="switch"]):not([data-yulor-interaction]):not(:disabled):not([aria-disabled="true"]):active::after { opacity: .12; }
+}
+/* Native press lifecycle also clears on touch cancellation; browser :active
+   can remain latched after a tap, so adapted controls never depend on it. */
+[data-yulor-interaction]:not([data-yulor-interaction="none"])[data-yulor-pressed="true"]:not([data-yulor-disabled="true"])::after { opacity: .12 !important; }
+/* Keep the press responder's hit area fixed, including presses at the edge. */
+[data-yulor-interaction="control"] > * {
+    transition: scale var(--yulor-interaction-fast) var(--yulor-interaction-ease);
+}
+[data-yulor-interaction="control"][data-yulor-pressed="true"]:not([data-yulor-disabled="true"]) > * { scale: var(--yulor-pressure); }
+@media (pointer: coarse) {
+    :where(button, a[href]):not([data-yulor-interaction]) { -webkit-tap-highlight-color: var(--yulor-focus-soft); }
+}
+:where([data-yulor-interaction], button, a[href], [role="button"], [role="tab"], [role="switch"], [role="menuitem"], [role="slider"], input, textarea, select, [tabindex], [contenteditable], .cm-editor, .cm-scroller, .cm-content):focus,
+:where([data-yulor-interaction], button, a[href], [role="button"], [role="tab"], [role="switch"], [role="menuitem"], [role="slider"], input, textarea, select, [tabindex], [contenteditable], .cm-editor, .cm-scroller, .cm-content):focus-visible,
+.cm-editor.cm-focused {
+    outline: none !important;
+    outline-offset: 0 !important;
+}
+:where([data-yulor-interaction]:not([data-yulor-interaction="none"]), button, a[href], [role="button"], [role="tab"], [role="switch"], [role="menuitem"]):not(:disabled):not([aria-disabled="true"]):not([data-yulor-disabled="true"]):focus-visible::after {
+    opacity: .065;
+}
+/* Nested row actions get the feedback, rather than illuminating both layers. */
+@supports selector(:has(*)) {
+    [data-yulor-interaction]:has([data-yulor-interaction]:not([data-yulor-interaction="none"]):hover):not([data-yulor-interaction="none"])::after { opacity: 0; }
+}
+
+:where(input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]), textarea, select) {
+    transition: border-color var(--yulor-interaction-fast) ease, box-shadow var(--yulor-interaction-settle) ease;
+}
+/* Focus stays inside the composer; the outside edge belongs to the working ring.
+   A separate inert layer also preserves the card's existing elevation shadow. */
+[data-yulor-focus-within="composer"]::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    box-shadow: inset 0 0 0 1px rgba(var(--yulor-feedback-ink), .14);
+    opacity: 0;
+    transition: opacity var(--yulor-interaction-fast) var(--yulor-interaction-ease);
+}
+[data-yulor-focus-within="composer"]:focus-within::before { opacity: 1; }
+[data-yulor-focus-within] :where(input, textarea):focus,
+[data-yulor-focus-within] :where(input, textarea):focus-visible { outline: none !important; box-shadow: none; }
+/* A segmented control owns one sliding background. Hover/press only changes
+   the label emphasis, never painting another stationary selection surface. */
+[data-yulor-tab][aria-selected="false"] > * {
+    opacity: .72;
+    transition: opacity var(--yulor-interaction-fast) var(--yulor-interaction-ease);
+}
+@media (hover: hover) and (pointer: fine) {
+    [data-yulor-tab]:hover > * { opacity: 1; }
+}
+[data-yulor-tab][data-yulor-pressed="true"] > * { opacity: 1; }
+/* Content-width segmented control (SettingsSegmentedControl): same curve and
+   duration as the `base` motion token, driven by transform only. */
+[data-yulor-segment-thumb="true"] {
+    transition: transform 200ms cubic-bezier(.16, 1, .3, 1), width 200ms cubic-bezier(.16, 1, .3, 1);
+}
+[data-yulor-segment-thumb="true"][data-armed="false"] { transition: none; }
+html[data-lmc-motion="gentle"] [data-yulor-segment-thumb="true"] { transition-duration: 140ms; }
+html[data-lmc-motion="off"] [data-yulor-segment-thumb="true"] { transition: none; }
+@media (prefers-reduced-motion: reduce) { [data-yulor-segment-thumb="true"] { transition: none; } }
+/* react-native-web ignores `hitSlop`. This invisible layer gives a small drawn
+   control its full hit area: 32px with a mouse, 44px on touch screens. The
+   "row" form only grows vertically so packed neighbours never overlap. */
+[data-yulor-hit]::before {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: max(100%, 32px);
+    height: max(100%, 32px);
+    transform: translate(-50%, -50%);
+}
+[data-yulor-hit="row"]::before { width: 100%; }
+[data-yulor-hit="below"]::before { top: 0; transform: translateX(-50%); }
+@media (pointer: coarse) {
+    [data-yulor-hit]::before { width: max(100%, 44px); height: max(100%, 44px); }
+    [data-yulor-hit="row"]::before { width: calc(100% + 2px); }
+}
+[data-yulor-surface="menu"] {
+    animation: yulor-menu-in 210ms cubic-bezier(.22, 1.16, .36, 1) both;
+}
+@keyframes yulor-menu-in {
+    from { opacity: 0; transform: translate3d(0, 8px, 0) scale(.95); }
+    to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+html[data-lmc-motion="gentle"] [data-yulor-surface="menu"] { animation-name: yulor-surface-fade; }
+@keyframes yulor-surface-fade { from { opacity: 0; } to { opacity: 1; } }
+html[data-lmc-motion="off"] [data-yulor-surface="menu"] { animation: none; }
+
+/* Smooth fade/lift for New Session greeting title once user starts typing. */
+[data-yulor-hero-greeting="true"] {
+    transition:
+        opacity 220ms cubic-bezier(.22, 1, .36, 1),
+        transform 240ms cubic-bezier(.22, 1, .36, 1);
+    will-change: opacity, transform;
+}
+[data-yulor-hero-greeting="true"][data-hidden="true"] {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(.98);
+    pointer-events: none;
+}
+
+/* Unified open + close motion for secondary menus, popovers, and autocomplete panels. */
+[data-yulor-popover-backdrop="true"] {
+    will-change: opacity;
+}
+[data-yulor-popover-backdrop="true"][data-state="entering"] {
+    opacity: 0;
+    transition: none;
+}
+[data-yulor-popover-backdrop="true"][data-state="open"] {
+    opacity: 1;
+    transition: opacity 175ms cubic-bezier(.16, 1, .3, 1);
+}
+[data-yulor-popover-backdrop="true"][data-state="closing"] {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 135ms cubic-bezier(.4, 0, 1, 1);
+}
+
+[data-yulor-popover="true"] {
+    will-change: opacity, transform;
+    --yulor-pop-y: 8px;
+    --yulor-pop-close-y: 5px;
+    transform-origin: center bottom;
+}
+[data-yulor-popover="true"][data-dir="down"] {
+    --yulor-pop-y: -8px;
+    --yulor-pop-close-y: -5px;
+}
+[data-yulor-popover="true"][data-origin="top-right"] { transform-origin: right top; }
+[data-yulor-popover="true"][data-origin="top-left"] { transform-origin: left top; }
+[data-yulor-popover="true"][data-origin="top-center"] { transform-origin: center top; }
+[data-yulor-popover="true"][data-origin="bottom-right"] { transform-origin: right bottom; }
+[data-yulor-popover="true"][data-origin="bottom-left"] { transform-origin: left bottom; }
+[data-yulor-popover="true"][data-origin="bottom-center"] { transform-origin: center bottom; }
+
+[data-yulor-popover="true"][data-state="entering"] {
+    opacity: 0;
+    transform: translate3d(0, var(--yulor-pop-y), 0) scale(.94);
+    pointer-events: none;
+    transition: none;
+}
+[data-yulor-popover="true"][data-state="open"] {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    pointer-events: auto;
+    transition:
+        opacity 175ms cubic-bezier(.16, 1, .3, 1),
+        transform 225ms cubic-bezier(.22, 1.18, .36, 1);
+}
+[data-yulor-popover="true"][data-state="closing"] {
+    opacity: 0;
+    transform: translate3d(0, var(--yulor-pop-close-y), 0) scale(.96);
+    pointer-events: none;
+    transition:
+        opacity 135ms cubic-bezier(.4, 0, 1, 1),
+        transform 135ms cubic-bezier(.4, 0, 1, 1);
+}
+/* Flush overlay popovers (e.g. phone AccountMenu aligned edge-to-edge with FloatingSessionDrawer):
+   animate strictly vertically with zero horizontal scale drift so left/right edges stay pixel-locked. */
+[data-yulor-popover="true"][data-flush="true"][data-state="entering"] {
+    opacity: 0;
+    transform: translate3d(0, var(--yulor-pop-y), 0);
+}
+[data-yulor-popover="true"][data-flush="true"][data-state="open"] {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    transition:
+        opacity 170ms cubic-bezier(.16, 1, .3, 1),
+        transform 200ms cubic-bezier(.22, 1, .36, 1);
+}
+[data-yulor-popover="true"][data-flush="true"][data-state="closing"] {
+    opacity: 0;
+    transform: translate3d(0, var(--yulor-pop-close-y), 0);
+}
+
+/* Sidebar sessions after a filter change: the new set settles in as one surface. */
+[data-yulor-list-swap="true"] {
+    animation: yulor-list-swap 160ms cubic-bezier(.16, 1, .3, 1);
+}
+@keyframes yulor-list-swap {
+    from { opacity: 0; transform: translate3d(0, 6px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+html[data-lmc-motion="gentle"] [data-yulor-list-swap="true"] { animation-name: yulor-surface-fade; }
+html[data-lmc-motion="off"] [data-yulor-list-swap="true"] { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+    [data-yulor-list-swap="true"] { animation: none; }
+}
+
+/* Crisp directional/subtle content transition when switching tabs in Settings & Prompt Assistant. */
+[data-yulor-tab-panel="true"] {
+    animation: yulor-tab-panel-up 185ms cubic-bezier(.22, 1, .36, 1) both;
+}
+[data-yulor-tab-panel="true"][data-dir="right"] {
+    animation-name: yulor-tab-panel-right;
+}
+[data-yulor-tab-panel="true"][data-dir="left"] {
+    animation-name: yulor-tab-panel-left;
+}
+@keyframes yulor-tab-panel-up {
+    from { opacity: 0; transform: translate3d(0, 6px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes yulor-tab-panel-right {
+    from { opacity: 0; transform: translate3d(10px, 0, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@keyframes yulor-tab-panel-left {
+    from { opacity: 0; transform: translate3d(-10px, 0, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+html[data-lmc-motion="gentle"] [data-yulor-tab-panel="true"] {
+    animation-name: yulor-surface-fade;
+    animation-duration: 150ms;
+}
+html[data-lmc-motion="off"] [data-yulor-tab-panel="true"] {
+    animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+    [data-yulor-tab-panel="true"] {
+        animation: none;
+    }
+}
+
+html[data-lmc-motion="gentle"] [data-yulor-popover="true"][data-state="entering"],
+html[data-lmc-motion="gentle"] [data-yulor-popover="true"][data-state="closing"] {
+    transform: none;
+}
+html[data-lmc-motion="gentle"] [data-yulor-popover="true"][data-state="open"] {
+    transition: opacity 130ms var(--yulor-interaction-ease);
+}
+html[data-lmc-motion="gentle"] [data-yulor-popover="true"][data-state="closing"] {
+    transition: opacity 100ms var(--yulor-interaction-ease);
+}
+
+/* Liquid morph motion for Send <-> Stop primary action & Prompt Bulb <-> Sparkles buttons. */
+[data-yulor-morph-btn="true"] {
+    transition:
+        background-color 230ms cubic-bezier(.22, 1, .36, 1),
+        border-color 230ms cubic-bezier(.22, 1, .36, 1),
+        box-shadow 230ms cubic-bezier(.22, 1, .36, 1);
+    will-change: transform, background-color;
+}
+[data-yulor-morph-btn="true"][data-morph-pop="a"] {
+    animation: yulor-morph-pop-a 270ms cubic-bezier(.22, 1.32, .36, 1);
+}
+[data-yulor-morph-btn="true"][data-morph-pop="b"] {
+    animation: yulor-morph-pop-b 270ms cubic-bezier(.22, 1.32, .36, 1);
+}
+@keyframes yulor-morph-pop-a {
+    0% { transform: scale(.84); }
+    56% { transform: scale(1.07); }
+    100% { transform: scale(1); }
+}
+@keyframes yulor-morph-pop-b {
+    0% { transform: scale(.84); }
+    56% { transform: scale(1.07); }
+    100% { transform: scale(1); }
+}
+
+[data-yulor-stop-pulse="true"]::before {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(200, 68, 72, 0.42);
+    pointer-events: none;
+    animation: yulor-stop-halo 2.1s cubic-bezier(.16, .8, .3, 1) infinite;
+}
+html.dark [data-yulor-stop-pulse="true"]::before {
+    border-color: rgba(184, 68, 72, 0.48);
+}
+@media (prefers-color-scheme: dark) {
+    html:not(.light) [data-yulor-stop-pulse="true"]::before {
+        border-color: rgba(184, 68, 72, 0.48);
+    }
+}
+@keyframes yulor-stop-halo {
+    0% { transform: scale(1); opacity: .62; }
+    72% { transform: scale(1.36); opacity: 0; }
+    100% { transform: scale(1.36); opacity: 0; }
+}
+
+[data-yulor-glyph-in="stop"] {
+    animation: yulor-glyph-in-stop 250ms cubic-bezier(.22, 1.38, .36, 1) both;
+}
+[data-yulor-glyph-in="send"] {
+    animation: yulor-glyph-in-send 240ms cubic-bezier(.22, 1.32, .36, 1) both;
+}
+[data-yulor-glyph-in="check"] {
+    animation: yulor-glyph-in-check 180ms cubic-bezier(.22, 1, .36, 1) both;
+}
+[data-yulor-glyph-in="sparkles"] {
+    animation: yulor-glyph-in-sparkles 270ms cubic-bezier(.22, 1.42, .36, 1) both;
+}
+[data-yulor-glyph-in="bulb"] {
+    animation: yulor-glyph-in-bulb 240ms cubic-bezier(.22, 1.28, .36, 1) both;
+}
+[data-yulor-glyph-out="true"] {
+    animation: yulor-glyph-out 175ms cubic-bezier(.4, 0, 1, 1) forwards;
+    pointer-events: none;
+}
+@keyframes yulor-glyph-in-stop {
+    from { opacity: 0; transform: scale(.34) rotate(-42deg); }
+    to { opacity: 1; transform: scale(1) rotate(0deg); }
+}
+@keyframes yulor-glyph-in-send {
+    from { opacity: 0; transform: translate3d(0, 6px, 0) scale(.52); }
+    to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes yulor-glyph-in-check {
+    from { opacity: 0; transform: scale(.68); }
+    to { opacity: 1; transform: scale(1); }
+}
+@keyframes yulor-glyph-in-sparkles {
+    from { opacity: 0; transform: scale(.36) rotate(-36deg); }
+    to { opacity: 1; transform: scale(1) rotate(0deg); }
+}
+@keyframes yulor-glyph-in-bulb {
+    from { opacity: 0; transform: scale(.45) rotate(24deg); }
+    to { opacity: 1; transform: scale(1) rotate(0deg); }
+}
+@keyframes yulor-glyph-out {
+    from { opacity: 1; transform: scale(1) rotate(0deg); }
+    to { opacity: 0; transform: scale(.35) rotate(32deg); }
+}
+
+/* Tactile send-launch impulse and async queue-row ceremony (honors gentle/off/reduced-motion). */
+[data-yulor-send-launch="a"] {
+    animation: yulor-send-launch-a 220ms cubic-bezier(.22, 1, .36, 1);
+}
+[data-yulor-send-launch="b"] {
+    animation: yulor-send-launch-b 220ms cubic-bezier(.22, 1, .36, 1);
+}
+/* Monochrome hairline ring: it is an overlay, so the button itself never changes size or opacity. */
+[data-yulor-send-launch="a"]::after,
+[data-yulor-send-launch="b"]::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+    border-radius: 999px;
+    border: 1px solid rgba(15, 23, 42, 0.22);
+    opacity: 0;
+    pointer-events: none;
+}
+html.dark [data-yulor-send-launch="a"]::after,
+html.dark [data-yulor-send-launch="b"]::after {
+    border-color: rgba(255, 255, 255, 0.34);
+}
+@media (prefers-color-scheme: dark) {
+    html:not(.light) [data-yulor-send-launch="a"]::after,
+    html:not(.light) [data-yulor-send-launch="b"]::after {
+        border-color: rgba(255, 255, 255, 0.34);
+    }
+}
+[data-yulor-send-launch="a"]::after {
+    animation: yulor-send-ring-a 320ms cubic-bezier(.16, .84, .3, 1) forwards;
+}
+[data-yulor-send-launch="b"]::after {
+    animation: yulor-send-ring-b 320ms cubic-bezier(.16, .84, .3, 1) forwards;
+}
+@keyframes yulor-send-launch-a {
+    0% { transform: scale(.92); }
+    55% { transform: scale(1.03); }
+    100% { transform: scale(1); }
+}
+@keyframes yulor-send-launch-b {
+    0% { transform: scale(.92); }
+    55% { transform: scale(1.03); }
+    100% { transform: scale(1); }
+}
+@keyframes yulor-send-ring-a {
+    0% { transform: scale(.98); opacity: .7; }
+    100% { transform: scale(1.36); opacity: 0; }
+}
+@keyframes yulor-send-ring-b {
+    0% { transform: scale(.98); opacity: .7; }
+    100% { transform: scale(1.36); opacity: 0; }
+}
+
+[data-yulor-queue-enter="true"],
+[data-yulor-queue-notice="true"] {
+    animation: yulor-queue-enter 190ms cubic-bezier(.22, 1, .36, 1) both;
+}
+@keyframes yulor-queue-enter {
+    from { opacity: 0; transform: translate3d(0, 6px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+[data-yulor-queue-row="queueing"],
+[data-yulor-queue-row="steer"],
+[data-yulor-queue-row="promote"] {
+    position: relative;
+    overflow: hidden;
+    transition: background-color 180ms ease, border-color 180ms ease, opacity 180ms ease;
+}
+[data-yulor-queue-row="queueing"]::after,
+[data-yulor-queue-row="steer"]::after,
+[data-yulor-queue-row="promote"]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    transform: translateX(-100%);
+    animation: yulor-queue-shimmer 1.35s linear infinite;
+}
+/* Whisper-quiet platinum glass sweep: one tone for every queue state. */
+[data-yulor-queue-row="queueing"]::after,
+[data-yulor-queue-row="steer"]::after,
+[data-yulor-queue-row="promote"]::after {
+    background: linear-gradient(90deg, transparent 0%, rgba(17, 24, 39, 0.042) 50%, transparent 100%);
+}
+html.dark [data-yulor-queue-row="queueing"]::after,
+html.dark [data-yulor-queue-row="steer"]::after,
+html.dark [data-yulor-queue-row="promote"]::after {
+    background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.055) 50%, transparent 100%);
+}
+@media (prefers-color-scheme: dark) {
+    html:not(.light) [data-yulor-queue-row="queueing"]::after,
+    html:not(.light) [data-yulor-queue-row="steer"]::after,
+    html:not(.light) [data-yulor-queue-row="promote"]::after {
+        background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.055) 50%, transparent 100%);
+    }
+}
+[data-yulor-queue-settled="true"]::after {
+    animation: none;
+    opacity: 0;
+}
+@keyframes yulor-queue-shimmer {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(100%); }
+}
+
+html[data-lmc-motion="gentle"] [data-yulor-stop-pulse="true"]::before { animation: none; opacity: 0; }
+html[data-lmc-motion="gentle"] [data-yulor-morph-btn="true"],
+html[data-lmc-motion="gentle"] [data-yulor-send-launch] { animation: none; }
+html[data-lmc-motion="gentle"] [data-yulor-send-launch]::after,
+html[data-lmc-motion="gentle"] [data-yulor-queue-row]::after { animation: none; opacity: 0; }
+html[data-lmc-motion="off"] [data-yulor-popover="true"],
+html[data-lmc-motion="off"] [data-yulor-popover-backdrop="true"],
+html[data-lmc-motion="off"] [data-yulor-morph-btn="true"],
+html[data-lmc-motion="off"] [data-yulor-stop-pulse="true"]::before,
+html[data-lmc-motion="off"] [data-yulor-glyph-in],
+html[data-lmc-motion="off"] [data-yulor-glyph-out],
+html[data-lmc-motion="off"] [data-yulor-send-launch],
+html[data-lmc-motion="off"] [data-yulor-send-launch]::after,
+html[data-lmc-motion="off"] [data-yulor-queue-enter="true"],
+html[data-lmc-motion="off"] [data-yulor-queue-notice="true"],
+html[data-lmc-motion="off"] [data-yulor-queue-row]::after {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+}
+html[data-lmc-motion="off"] [data-yulor-stop-pulse="true"]::before,
+html[data-lmc-motion="off"] [data-yulor-send-launch]::after,
+html[data-lmc-motion="off"] [data-yulor-queue-row]::after {
+    opacity: 0 !important;
+}
+@media (prefers-reduced-motion: reduce) {
+    :root { --yulor-interaction-fast: 0ms !important; --yulor-interaction-settle: 0ms !important; --yulor-pressure: 1 !important; }
+    [data-yulor-surface="menu"],
+    [data-yulor-popover="true"],
+    [data-yulor-popover-backdrop="true"],
+    [data-yulor-morph-btn="true"],
+    [data-yulor-stop-pulse="true"]::before,
+    [data-yulor-glyph-in],
+    [data-yulor-glyph-out],
+    [data-yulor-send-launch],
+    [data-yulor-send-launch]::after,
+    [data-yulor-queue-enter="true"],
+    [data-yulor-queue-notice="true"],
+    [data-yulor-queue-row]::after {
+        animation: none !important;
+        transition: none !important;
+        transform: none !important;
+    }
+    [data-yulor-stop-pulse="true"]::before,
+    [data-yulor-send-launch]::after,
+    [data-yulor-queue-row]::after {
+        opacity: 0 !important;
+    }
+}
+
+/* Reorder positioning stays functional; only the decorative settling is optional. */
+html[data-lmc-motion="off"] [data-yulor-reorder] { transition: none !important; }
+@media (prefers-reduced-motion: reduce) { [data-yulor-reorder] { transition: none !important; } }
+
+/* Read-only dashboard cards retain normal selection and fixed hit geometry. */
+[data-yulor-card]::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background: rgba(var(--yulor-feedback-ink), .018);
+    box-shadow: inset 0 0 0 1px rgba(var(--yulor-feedback-ink), .12), 0 4px 16px rgba(var(--yulor-feedback-ink), .08);
+    opacity: 0;
+    transition: opacity var(--yulor-interaction-settle) var(--yulor-interaction-ease);
+}
+[data-yulor-card]:focus-within::before { opacity: 1; }
+@media (hover: hover) and (pointer: fine) {
+    [data-yulor-card]:hover::before { opacity: 1; }
+}
+@supports selector(:has(*)) {
+    [data-yulor-card]:has([data-yulor-card]:focus-within)::before { opacity: 0; }
+    [data-yulor-card]:has([data-yulor-interaction]:focus-visible)::before { opacity: 0; }
+    @media (hover: hover) and (pointer: fine) {
+        [data-yulor-card]:has([data-yulor-card]:hover)::before { opacity: 0; }
+        [data-yulor-card]:has([data-yulor-interaction]:not([data-yulor-interaction="none"]):hover)::before { opacity: 0; }
+    }
+}
+[data-yulor-disclosure="chevron"] {
+    transition: transform var(--yulor-interaction-settle) var(--yulor-interaction-ease);
+}
+[data-yulor-disclosure="content"] {
+    animation: yulor-surface-fade var(--yulor-interaction-settle) var(--yulor-interaction-ease) both;
+}
+html[data-lmc-motion="off"] [data-yulor-disclosure="content"] { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+    [data-yulor-disclosure="content"] { animation: none !important; }
+}
+
+/* Inline prose links own text emphasis rather than a rectangular overlay. */
+[data-lmc-link="true"] { transition: opacity var(--yulor-interaction-fast) var(--yulor-interaction-ease); }
+@media (hover: hover) and (pointer: fine) {
+    [data-lmc-link="true"]:hover { opacity: .82; text-decoration-thickness: 2px; text-underline-offset: 3px; }
+}
+
+/* Calm floating text-selection toolbar: enter lift/fade, quick fade-out, smooth live reposition. */
+[data-lmc-quote-bar="true"] {
+    will-change: opacity, transform;
+    transform-origin: center bottom;
+}
+[data-lmc-quote-bar="true"][data-state="entering"] {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(.97);
+    pointer-events: none;
+    transition: none;
+}
+[data-lmc-quote-bar="true"][data-state="open"] {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    pointer-events: auto;
+    transition:
+        opacity 160ms var(--yulor-interaction-ease),
+        transform 160ms var(--yulor-interaction-ease);
+}
+[data-lmc-quote-bar="true"][data-state="open"][data-reposition="true"] {
+    transition:
+        opacity 160ms var(--yulor-interaction-ease),
+        transform 160ms var(--yulor-interaction-ease),
+        left 140ms var(--yulor-interaction-ease),
+        top 140ms var(--yulor-interaction-ease);
+}
+[data-lmc-quote-bar="true"][data-state="closing"] {
+    opacity: 0;
+    transform: translate3d(0, 3px, 0) scale(.985);
+    pointer-events: none;
+    transition:
+        opacity 110ms var(--yulor-interaction-ease),
+        transform 110ms var(--yulor-interaction-ease);
+}
+html[data-lmc-motion="gentle"] [data-lmc-quote-bar="true"][data-state="entering"],
+html[data-lmc-motion="gentle"] [data-lmc-quote-bar="true"][data-state="closing"] {
+    transform: none;
+}
+html[data-lmc-motion="gentle"] [data-lmc-quote-bar="true"][data-state="open"] {
+    transition: opacity 120ms var(--yulor-interaction-ease);
+}
+html[data-lmc-motion="gentle"] [data-lmc-quote-bar="true"][data-state="closing"] {
+    transition: opacity 90ms var(--yulor-interaction-ease);
+}
+html[data-lmc-motion="off"] [data-lmc-quote-bar="true"] {
+    transition: none !important;
+    transform: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+    [data-lmc-quote-bar="true"] {
+        transition: none !important;
+        transform: none !important;
+    }
+}
+
+/* Universal smooth expand/collapse across Yulor (CSS grid 0fr <-> 1fr + subtle fade/slide + rotating chevron). */
+[data-yulor-collapsible="true"],
+[data-yulor-checklist-body] {
+    display: grid !important;
+    grid-template-rows: 1fr;
+    transition: grid-template-rows 220ms var(--yulor-interaction-ease);
+}
+[data-yulor-collapsible="true"][data-collapsed="true"],
+[data-yulor-checklist-body][data-collapsed="true"] {
+    grid-template-rows: 0fr;
+}
+[data-yulor-collapsible-inner="true"],
+[data-yulor-checklist-inner] {
+    min-height: 0;
+    overflow: hidden;
+    overflow: clip;
+    opacity: 1;
+    visibility: visible;
+    transform: translate3d(0, 0, 0);
+    transition:
+        opacity 180ms var(--yulor-interaction-ease),
+        transform 220ms var(--yulor-interaction-ease),
+        visibility 0s linear 0s;
+}
+[data-yulor-collapsible="true"][data-collapsed="true"] > [data-yulor-collapsible-inner="true"],
+[data-yulor-checklist-body][data-collapsed="true"] > [data-yulor-checklist-inner] {
+    opacity: 0;
+    visibility: hidden;
+    transform: translate3d(0, -4px, 0);
+    pointer-events: none;
+    transition:
+        opacity 180ms var(--yulor-interaction-ease),
+        transform 220ms var(--yulor-interaction-ease),
+        visibility 0s linear 220ms;
+}
+[data-yulor-chevron="true"],
+[data-yulor-checklist-chevron] {
+    transition: transform 220ms var(--yulor-interaction-ease);
+}
+[data-yulor-chevron="true"][data-chevron-mode="forward-down"] {
+    transform: rotate(0deg);
+}
+[data-yulor-chevron="true"][data-chevron-mode="forward-down"][data-expanded="true"] {
+    transform: rotate(90deg);
+}
+[data-yulor-chevron="true"][data-chevron-mode="down-up"] {
+    transform: rotate(0deg);
+}
+[data-yulor-chevron="true"][data-chevron-mode="down-up"][data-expanded="true"] {
+    transform: rotate(180deg);
+}
+[data-yulor-chevron="true"][data-chevron-mode="up-down"] {
+    transform: rotate(180deg);
+}
+[data-yulor-chevron="true"][data-chevron-mode="up-down"][data-expanded="true"] {
+    transform: rotate(0deg);
+}
+[data-yulor-checklist-chevron] {
+    transform: rotate(0deg);
+}
+[data-yulor-checklist-chevron][data-collapsed="true"] {
+    transform: rotate(180deg);
+}
+[data-yulor-checklist-fill] {
+    transition: width 280ms var(--yulor-interaction-ease);
+}
+[data-yulor-checklist-arc="true"] {
+    transition: stroke-dashoffset 320ms var(--yulor-interaction-ease);
+}
+@keyframes yulor-step-pulse {
+    0%, 100% {
+        transform: scale(1);
+        opacity: 0.92;
+    }
+    50% {
+        transform: scale(1.24);
+        opacity: 0.42;
+    }
+}
+[data-yulor-step-pulse="true"] {
+    animation: yulor-step-pulse 1.9s ease-in-out infinite;
+}
+html[data-lmc-motion="gentle"] [data-yulor-collapsible-inner="true"],
+html[data-lmc-motion="gentle"] [data-yulor-checklist-inner] {
+    transform: none !important;
+}
+html[data-lmc-motion="off"] [data-yulor-collapsible="true"],
+html[data-lmc-motion="off"] [data-yulor-collapsible-inner="true"],
+html[data-lmc-motion="off"] [data-yulor-chevron="true"],
+html[data-lmc-motion="off"] [data-yulor-checklist-body],
+html[data-lmc-motion="off"] [data-yulor-checklist-inner],
+html[data-lmc-motion="off"] [data-yulor-checklist-chevron],
+html[data-lmc-motion="off"] [data-yulor-checklist-fill],
+html[data-lmc-motion="off"] [data-yulor-checklist-arc="true"],
+html[data-lmc-motion="off"] [data-yulor-step-pulse="true"] {
+    transition: none !important;
+    animation: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+    [data-yulor-collapsible="true"],
+    [data-yulor-collapsible-inner="true"],
+    [data-yulor-chevron="true"],
+    [data-yulor-checklist-body],
+    [data-yulor-checklist-inner],
+    [data-yulor-checklist-chevron],
+    [data-yulor-checklist-fill],
+    [data-yulor-checklist-arc="true"],
+    [data-yulor-step-pulse="true"] {
+        transition: none !important;
+        animation: none !important;
+    }
+}
+
+/* Static web dialogs: backdrop fade plus a short panel lift, CSS only. The panel ends on
+   `transform: none` and fills backwards only, so once settled it is never the containing
+   block of a fixed-position popover inside the dialog. BaseModal holds `closing` for 135ms. */
+[data-yulor-modal-backdrop="true"][data-state="open"] {
+    animation: yulor-modal-backdrop-in 160ms cubic-bezier(.16, 1, .3, 1) backwards;
+}
+[data-yulor-modal-backdrop="true"][data-state="closing"] {
+    animation: yulor-modal-backdrop-out 130ms cubic-bezier(.4, 0, 1, 1) forwards;
+}
+[data-yulor-modal-panel="true"][data-state="open"] {
+    animation: yulor-modal-panel-in 210ms cubic-bezier(.22, 1.08, .36, 1) backwards;
+}
+[data-yulor-modal-panel="true"][data-state="closing"] {
+    animation: yulor-modal-panel-out 130ms cubic-bezier(.4, 0, 1, 1) forwards;
+}
+@keyframes yulor-modal-backdrop-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes yulor-modal-backdrop-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes yulor-modal-panel-in {
+    from { opacity: 0; transform: translate3d(0, 8px, 0) scale(.972); }
+    to { opacity: 1; transform: none; }
+}
+@keyframes yulor-modal-panel-out {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0; transform: translate3d(0, 4px, 0) scale(.985); }
+}
+
+/* Newly arrived items (comments, screenshots, changed badges), the composer queue strip and
+   its inline editor, and a diagram that has just finished rendering. */
+[data-yulor-item-enter="true"] { animation: yulor-item-enter 200ms cubic-bezier(.22, 1, .36, 1) backwards; }
+[data-yulor-queue-strip="true"] { animation: yulor-item-enter 210ms cubic-bezier(.22, 1, .36, 1) backwards; }
+[data-yulor-queue-edit="true"] { animation: yulor-item-enter 180ms cubic-bezier(.22, 1, .36, 1) backwards; }
+[data-yulor-mermaid-in="true"] { animation: yulor-surface-fade 180ms cubic-bezier(.22, 1, .36, 1) backwards; }
+@keyframes yulor-item-enter {
+    from { opacity: 0; transform: translate3d(0, 6px, 0) scale(.985); }
+    to { opacity: 1; transform: none; }
+}
+
+/* Batch connector between queue numerals: grows down from its own numeral. */
+[data-yulor-queue-rail] {
+    transform-origin: center top;
+    transition: opacity 180ms var(--yulor-interaction-ease), transform 220ms var(--yulor-interaction-ease);
+}
+
+/* Upvote and cheer: one spring per press; `a` and `b` are twins so every press replays. */
+[data-yulor-tactile-pop="a"] { animation: yulor-tactile-pop-a 240ms cubic-bezier(.22, 1.38, .36, 1); }
+[data-yulor-tactile-pop="b"] { animation: yulor-tactile-pop-b 240ms cubic-bezier(.22, 1.38, .36, 1); }
+[data-yulor-cheer-pop="a"] { animation: yulor-tactile-pop-a 280ms cubic-bezier(.22, 1.38, .36, 1); }
+[data-yulor-cheer-pop="b"] { animation: yulor-tactile-pop-b 280ms cubic-bezier(.22, 1.38, .36, 1); }
+@keyframes yulor-tactile-pop-a {
+    0% { transform: scale(.88); }
+    55% { transform: scale(1.08); }
+    100% { transform: scale(1); }
+}
+@keyframes yulor-tactile-pop-b {
+    0% { transform: scale(.88); }
+    55% { transform: scale(1.08); }
+    100% { transform: scale(1); }
+}
+[data-yulor-cheer-pop]::before {
+    content: "";
+    position: absolute;
+    inset: -2px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(198, 156, 82, 0.6);
+    opacity: 0;
+    pointer-events: none;
+}
+[data-yulor-cheer-pop="a"]::before { animation: yulor-cheer-halo-a 460ms cubic-bezier(.16, .84, .3, 1); }
+[data-yulor-cheer-pop="b"]::before { animation: yulor-cheer-halo-b 460ms cubic-bezier(.16, .84, .3, 1); }
+@keyframes yulor-cheer-halo-a {
+    0% { transform: scale(.96); opacity: .8; }
+    100% { transform: scale(1.26); opacity: 0; }
+}
+@keyframes yulor-cheer-halo-b {
+    0% { transform: scale(.96); opacity: .8; }
+    100% { transform: scale(1.26); opacity: 0; }
+}
+
+/* Leaderboard rings, gauges and meter fills glide to the next member's value. */
+[data-yulor-progress-arc="true"] { transition: stroke-dashoffset 360ms cubic-bezier(.22, 1, .36, 1); }
+[data-yulor-progress-fill="true"] { transition: width 300ms cubic-bezier(.22, 1, .36, 1); }
+
+/* Diagram viewer: buttons and double-click glide; drag and wheel stay 1:1 with the pointer. */
+[data-yulor-mermaid-zoom="smooth"] { transition: transform 180ms cubic-bezier(.22, 1, .36, 1); }
+[data-yulor-mermaid-zoom="instant"] { transition: none; }
+
+html[data-lmc-motion="gentle"] [data-yulor-modal-backdrop="true"][data-state="open"] { animation-duration: 140ms; }
+html[data-lmc-motion="gentle"] [data-yulor-modal-panel="true"][data-state="open"] { animation-name: yulor-modal-backdrop-in; animation-duration: 140ms; }
+html[data-lmc-motion="gentle"] [data-yulor-modal-panel="true"][data-state="closing"] { animation-name: yulor-modal-backdrop-out; }
+html[data-lmc-motion="gentle"] [data-yulor-item-enter="true"],
+html[data-lmc-motion="gentle"] [data-yulor-queue-strip="true"],
+html[data-lmc-motion="gentle"] [data-yulor-queue-edit="true"],
+html[data-lmc-motion="gentle"] [data-yulor-mermaid-in="true"] { animation-name: yulor-surface-fade; animation-duration: 140ms; }
+html[data-lmc-motion="gentle"] [data-yulor-queue-rail] { transition: opacity 140ms var(--yulor-interaction-ease); }
+html[data-lmc-motion="gentle"] [data-yulor-tactile-pop],
+html[data-lmc-motion="gentle"] [data-yulor-cheer-pop],
+html[data-lmc-motion="gentle"] [data-yulor-cheer-pop]::before { animation: none; }
+html[data-lmc-motion="gentle"] [data-yulor-progress-arc="true"],
+html[data-lmc-motion="gentle"] [data-yulor-progress-fill="true"],
+html[data-lmc-motion="gentle"] [data-yulor-mermaid-zoom="smooth"] { transition-duration: 140ms; }
+html[data-lmc-motion="off"] [data-yulor-modal-backdrop="true"],
+html[data-lmc-motion="off"] [data-yulor-modal-panel="true"],
+html[data-lmc-motion="off"] [data-yulor-item-enter="true"],
+html[data-lmc-motion="off"] [data-yulor-queue-strip="true"],
+html[data-lmc-motion="off"] [data-yulor-queue-edit="true"],
+html[data-lmc-motion="off"] [data-yulor-mermaid-in="true"],
+html[data-lmc-motion="off"] [data-yulor-queue-rail],
+html[data-lmc-motion="off"] [data-yulor-tactile-pop],
+html[data-lmc-motion="off"] [data-yulor-cheer-pop],
+html[data-lmc-motion="off"] [data-yulor-cheer-pop]::before,
+html[data-lmc-motion="off"] [data-yulor-progress-arc="true"],
+html[data-lmc-motion="off"] [data-yulor-progress-fill="true"],
+html[data-lmc-motion="off"] [data-yulor-mermaid-zoom] {
+    animation: none !important;
+    transition: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+    [data-yulor-modal-backdrop="true"],
+    [data-yulor-modal-panel="true"],
+    [data-yulor-item-enter="true"],
+    [data-yulor-queue-strip="true"],
+    [data-yulor-queue-edit="true"],
+    [data-yulor-mermaid-in="true"],
+    [data-yulor-queue-rail],
+    [data-yulor-tactile-pop],
+    [data-yulor-cheer-pop],
+    [data-yulor-cheer-pop]::before,
+    [data-yulor-progress-arc="true"],
+    [data-yulor-progress-fill="true"],
+    [data-yulor-mermaid-zoom] {
+        animation: none !important;
+        transition: none !important;
+    }
+}
+
+/* Hidden top-left Yulor logo click easter egg (pure GPU transform/opacity; zero layout shift). */
+@keyframes yulor-logo-boop-a {
+    0% { transform: scale(1) rotate(0deg); }
+    20% { transform: scale(0.88, 1.08) rotate(-11deg); }
+    46% { transform: scale(1.10, 0.93) rotate(9deg); }
+    72% { transform: scale(0.97, 1.03) rotate(-4deg); }
+    100% { transform: scale(1) rotate(0deg); }
+}
+@keyframes yulor-logo-boop-b {
+    0% { transform: scale(1) rotate(0deg); }
+    20% { transform: scale(0.88, 1.08) rotate(11deg); }
+    46% { transform: scale(1.10, 0.93) rotate(-9deg); }
+    72% { transform: scale(0.97, 1.03) rotate(4deg); }
+    100% { transform: scale(1) rotate(0deg); }
+}
+@keyframes yulor-logo-celebrate {
+    0% { transform: scale(1) rotate(0deg); }
+    18% { transform: scale(0.82) rotate(-14deg); }
+    44% { transform: scale(1.18) rotate(12deg); }
+    66% { transform: scale(0.94) rotate(-6deg); }
+    84% { transform: scale(1.06) rotate(3deg); }
+    100% { transform: scale(1) rotate(0deg); }
+}
+@keyframes yulor-egg-float {
+    0% { opacity: 0; transform: translate3d(-4px, 4px, 0) scale(0.76); }
+    18% { opacity: 1; transform: translate3d(2px, -4px, 0) scale(1.04); }
+    70% { opacity: 1; transform: translate3d(6px, -14px, 0) scale(1); }
+    100% { opacity: 0; transform: translate3d(8px, -22px, 0) scale(0.92); }
+}
+@keyframes yulor-egg-thanks {
+    0% { opacity: 0; transform: translate3d(-4px, 5px, 0) scale(0.72); }
+    14% { opacity: 1; transform: translate3d(3px, -3px, 0) scale(1.08); }
+    26% { opacity: 1; transform: translate3d(4px, -5px, 0) scale(1); }
+    78% { opacity: 1; transform: translate3d(5px, -8px, 0) scale(1); }
+    100% { opacity: 0; transform: translate3d(7px, -16px, 0) scale(0.94); }
+}
+@keyframes yulor-egg-spark {
+    0% { opacity: 0; transform: translate3d(0, 0, 0) scale(0.2); }
+    24% { opacity: 1; transform: translate3d(calc(var(--egg-tx, 0px) * 0.6), calc(var(--egg-ty, 0px) * 0.6), 0) scale(var(--egg-sc, 1)); }
+    100% { opacity: 0; transform: translate3d(var(--egg-tx, 0px), var(--egg-ty, 0px), 0) scale(0.15); }
+}
+[data-yulor-logo-boop="a"] {
+    animation: yulor-logo-boop-a 380ms cubic-bezier(.22, 1.32, .36, 1);
+    transform-origin: center;
+}
+[data-yulor-logo-boop="b"] {
+    animation: yulor-logo-boop-b 380ms cubic-bezier(.22, 1.32, .36, 1);
+    transform-origin: center;
+}
+[data-yulor-logo-boop="celebrate"] {
+    animation: yulor-logo-celebrate 560ms cubic-bezier(.22, 1.38, .36, 1);
+    transform-origin: center;
+}
+[data-yulor-egg-pill="step"] {
+    animation: yulor-egg-float 940ms cubic-bezier(.22, 1, .36, 1) forwards;
+    will-change: transform, opacity;
+}
+[data-yulor-egg-pill="thanks"] {
+    animation: yulor-egg-thanks 1700ms cubic-bezier(.22, 1, .36, 1) forwards;
+    will-change: transform, opacity;
+}
+[data-yulor-egg-spark="true"] {
+    animation: yulor-egg-spark 580ms cubic-bezier(.16, 1, .3, 1) forwards;
+    will-change: transform, opacity;
+}
+html[data-lmc-motion="off"] [data-yulor-logo-boop],
+html[data-lmc-motion="off"] [data-yulor-egg-spark="true"],
+html[data-lmc-motion="off"] [data-yulor-tooltip-pill="true"] {
+    animation: none !important;
+    transform: none !important;
+}
+html[data-lmc-motion="off"] [data-yulor-egg-pill] {
+    animation: yulor-surface-fade 220ms ease both;
+}
+
+/* Christmas auto-skin (Dec 24-26): the Santa hat pom-pom lives inside the logo boop wrapper.
+   A few gentle idle swings after mount (finite, so the sidebar never paints forever), and an
+   energetic kick on every click. SVG-local pivot: the pom group's own origin is the hat tip. */
+@keyframes yulor-xmas-pom-sway {
+    0%, 100% { transform: rotate(-2deg); }
+    50% { transform: rotate(6deg); }
+}
+@keyframes yulor-xmas-pom-kick {
+    0% { transform: rotate(0deg); }
+    22% { transform: rotate(24deg); }
+    48% { transform: rotate(-14deg); }
+    74% { transform: rotate(6deg); }
+    100% { transform: rotate(0deg); }
+}
+.yulor-xmas-pom {
+    transform-box: view-box;
+    transform-origin: 0 0;
+    animation: yulor-xmas-pom-sway 3.6s ease-in-out 3;
+}
+[data-yulor-logo-boop] .yulor-xmas-pom {
+    animation: yulor-xmas-pom-kick 640ms cubic-bezier(.22, 1.3, .36, 1);
+}
+[data-yulor-logo-boop="celebrate"] .yulor-xmas-pom {
+    animation: yulor-xmas-pom-kick 800ms cubic-bezier(.22, 1.38, .36, 1);
+}
+html[data-lmc-motion="off"] .yulor-xmas-pom {
+    animation: none !important;
+    transform: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+    .yulor-xmas-pom,
+    [data-yulor-logo-boop] .yulor-xmas-pom {
+        animation: none !important;
+        transform: none !important;
+    }
+}
+
+/* New Year's Day auto-skin (Dec 31 - Jan 2): the gala crown's star tip and two firework starlets
+   live inside the logo boop wrapper. A few gentle idle twinkles after mount (finite, so the
+   sidebar never paints forever), and a spin-kick on every click. Each group pivots on its own
+   local origin (the star / starlet center). */
+@keyframes yulor-ny-twinkle {
+    0%, 100% { transform: scale(0.9); opacity: 0.85; }
+    50% { transform: scale(1.1); opacity: 1; }
+}
+@keyframes yulor-ny-star-kick {
+    0% { transform: rotate(0deg) scale(1); }
+    40% { transform: rotate(45deg) scale(1.3); }
+    100% { transform: rotate(90deg) scale(1); }
+}
+@keyframes yulor-ny-fw-glow {
+    0%, 100% { transform: rotate(0deg) scale(0.82); opacity: 0.55; }
+    50% { transform: rotate(22deg) scale(1.08); opacity: 1; }
+}
+@keyframes yulor-ny-fw-kick {
+    0% { transform: rotate(0deg) scale(0.7); opacity: 0.6; }
+    35% { transform: rotate(60deg) scale(1.45); opacity: 1; }
+    100% { transform: rotate(120deg) scale(1); opacity: 0.9; }
+}
+.yulor-ny-star,
+.yulor-ny-fw,
+.yulor-ny-fw-2 {
+    transform-box: view-box;
+    transform-origin: 0 0;
+}
+.yulor-ny-star {
+    animation: yulor-ny-twinkle 3.2s ease-in-out 3;
+}
+.yulor-ny-fw {
+    animation: yulor-ny-fw-glow 3.8s ease-in-out 3;
+}
+.yulor-ny-fw-2 {
+    animation: yulor-ny-fw-glow 4.6s ease-in-out -1.7s 3;
+}
+[data-yulor-logo-boop] .yulor-ny-star {
+    animation: yulor-ny-star-kick 520ms cubic-bezier(.22, 1.3, .36, 1);
+}
+[data-yulor-logo-boop] .yulor-ny-fw,
+[data-yulor-logo-boop] .yulor-ny-fw-2 {
+    animation: yulor-ny-fw-kick 640ms cubic-bezier(.22, 1.3, .36, 1);
+}
+[data-yulor-logo-boop="celebrate"] .yulor-ny-fw,
+[data-yulor-logo-boop="celebrate"] .yulor-ny-fw-2 {
+    animation: yulor-ny-fw-kick 820ms cubic-bezier(.22, 1.38, .36, 1);
+}
+html[data-lmc-motion="off"] .yulor-ny-star,
+html[data-lmc-motion="off"] .yulor-ny-fw,
+html[data-lmc-motion="off"] .yulor-ny-fw-2 {
+    animation: none !important;
+    transform: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+    .yulor-ny-star,
+    .yulor-ny-fw,
+    .yulor-ny-fw-2,
+    [data-yulor-logo-boop] .yulor-ny-star,
+    [data-yulor-logo-boop] .yulor-ny-fw,
+    [data-yulor-logo-boop] .yulor-ny-fw-2 {
+        animation: none !important;
+        transform: none !important;
+    }
+}
+
+/* Full-year holiday skins: one pair of shared classes for every topper. `sway` swings a hanging
+   piece (tassel, pennant, charm) and `twinkle` breathes a small spark. Both run a few finite idle
+   cycles after mount and kick on every logo click. Each group pivots on its own local origin. */
+@keyframes yulor-hol-sway {
+    0%, 100% { transform: rotate(-3deg); }
+    50% { transform: rotate(5deg); }
+}
+@keyframes yulor-hol-sway-kick {
+    0% { transform: rotate(0deg); }
+    22% { transform: rotate(20deg); }
+    48% { transform: rotate(-13deg); }
+    74% { transform: rotate(6deg); }
+    100% { transform: rotate(0deg); }
+}
+@keyframes yulor-hol-twinkle {
+    0%, 100% { transform: scale(0.84); opacity: 0.7; }
+    50% { transform: scale(1.1); opacity: 1; }
+}
+@keyframes yulor-hol-twinkle-kick {
+    0% { transform: rotate(0deg) scale(0.8); opacity: 0.7; }
+    38% { transform: rotate(30deg) scale(1.45); opacity: 1; }
+    100% { transform: rotate(0deg) scale(1); opacity: 1; }
+}
+.yulor-hol-sway,
+.yulor-hol-twinkle {
+    transform-box: view-box;
+    transform-origin: 0 0;
+}
+.yulor-hol-sway {
+    animation: yulor-hol-sway 3.6s ease-in-out 3;
+}
+.yulor-hol-twinkle {
+    animation: yulor-hol-twinkle 3.4s ease-in-out 3;
+}
+.yulor-hol-twinkle-late {
+    animation: yulor-hol-twinkle 4.4s ease-in-out -1.6s 3;
+}
+[data-yulor-logo-boop] .yulor-hol-sway {
+    animation: yulor-hol-sway-kick 640ms cubic-bezier(.22, 1.3, .36, 1);
+}
+[data-yulor-logo-boop] .yulor-hol-twinkle {
+    animation: yulor-hol-twinkle-kick 560ms cubic-bezier(.22, 1.3, .36, 1);
+}
+[data-yulor-logo-boop="celebrate"] .yulor-hol-sway {
+    animation: yulor-hol-sway-kick 820ms cubic-bezier(.22, 1.38, .36, 1);
+}
+[data-yulor-logo-boop="celebrate"] .yulor-hol-twinkle {
+    animation: yulor-hol-twinkle-kick 780ms cubic-bezier(.22, 1.38, .36, 1);
+}
+html[data-lmc-motion="off"] .yulor-hol-sway,
+html[data-lmc-motion="off"] .yulor-hol-twinkle {
+    animation: none !important;
+    transform: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+    .yulor-hol-sway,
+    .yulor-hol-twinkle,
+    [data-yulor-logo-boop] .yulor-hol-sway,
+    [data-yulor-logo-boop] .yulor-hol-twinkle {
+        animation: none !important;
+        transform: none !important;
+    }
+}
+
+/* Desktop hover tooltip floating pill (GPU opacity/transform only, zero layout shift). */
+@keyframes yulor-tooltip-in-bottom {
+    from { opacity: 0; transform: translate3d(0, -3px, 0) scale(.97); }
+    to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes yulor-tooltip-in-top {
+    from { opacity: 0; transform: translate3d(0, 3px, 0) scale(.97); }
+    to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+[data-yulor-tooltip-pill="true"][data-placement="bottom"] {
+    animation: yulor-tooltip-in-bottom 120ms cubic-bezier(.2, .8, .2, 1) both;
+    will-change: opacity, transform;
+}
+[data-yulor-tooltip-pill="true"][data-placement="top"] {
+    animation: yulor-tooltip-in-top 120ms cubic-bezier(.2, .8, .2, 1) both;
+    will-change: opacity, transform;
+}
+@media (prefers-reduced-motion: reduce) {
+    [data-yulor-logo-boop],
+    [data-yulor-egg-spark="true"],
+    [data-yulor-tooltip-pill="true"] {
+        animation: none !important;
+        transform: none !important;
+    }
+    [data-yulor-egg-pill] {
+        animation: yulor-surface-fade 220ms ease both;
+    }
+}

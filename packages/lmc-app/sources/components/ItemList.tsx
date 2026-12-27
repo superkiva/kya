@@ -1,0 +1,115 @@
+import * as React from 'react';
+import { 
+    ScrollView, 
+    View, 
+    StyleProp, 
+    ViewStyle,
+    Platform,
+    ScrollViewProps
+} from 'react-native';
+import { StyleSheet, useUnistyles } from 'react-native-unistyles';
+import { FlatSettingsContext, useFlatSettings, usePaneFill } from './lmc/settings/flatSettings';
+import { layout } from './layout';
+import { uiStableGutter } from './ui/tokens';
+
+export interface ItemListProps extends ScrollViewProps {
+    children: React.ReactNode;
+    style?: StyleProp<ViewStyle>;
+    containerStyle?: StyleProp<ViewStyle>;
+    insetGrouped?: boolean;
+}
+
+const stylesheet = StyleSheet.create((theme, runtime) => ({
+    container: {
+        flex: 1,
+        backgroundColor: theme.colors.groupped.background,
+    },
+    contentContainer: {
+        paddingBottom: Platform.select({ ios: 34, default: 16 }),
+        paddingTop: 0,
+    },
+}));
+
+export const ItemList = React.memo<ItemListProps>((props) => {
+    const { theme } = useUnistyles();
+    const styles = stylesheet;
+    
+    const {
+        children,
+        style,
+        containerStyle,
+        insetGrouped = true,
+        ...scrollViewProps
+    } = props;
+
+    const isIOS = Platform.OS === 'ios';
+    const isWeb = Platform.OS === 'web';
+    
+    const flat = useFlatSettings() || isWeb;
+    const fill = usePaneFill();
+    const backgroundColor = flat ? theme.colors.surface : theme.colors.groupped.background;
+
+    return (
+        <FlatSettingsContext.Provider value={flat}>
+        <ScrollView 
+            style={[
+                styles.container,
+                { backgroundColor },
+                isWeb && uiStableGutter,
+                style
+            ]}
+            contentContainerStyle={[
+                styles.contentContainer,
+                flat && { paddingBottom: 16 },
+                // A standalone route has no window around it, so the list bounds every card alike.
+                isWeb && !fill && { width: '100%', maxWidth: layout.maxWidth, alignSelf: 'center' },
+                containerStyle
+            ]}
+            showsVerticalScrollIndicator={scrollViewProps.showsVerticalScrollIndicator !== undefined 
+                ? scrollViewProps.showsVerticalScrollIndicator 
+                : true}
+            contentInsetAdjustmentBehavior={(isIOS && !isWeb) ? 'automatic' : undefined}
+            {...scrollViewProps}
+        >
+            {children}
+        </ScrollView>
+        </FlatSettingsContext.Provider>
+    );
+});
+
+export const ItemListStatic = React.memo<Omit<ItemListProps, keyof ScrollViewProps> & {
+    children: React.ReactNode;
+    style?: StyleProp<ViewStyle>;
+    containerStyle?: StyleProp<ViewStyle>;
+    insetGrouped?: boolean;
+}>((props) => {
+    const { theme } = useUnistyles();
+    
+    const {
+        children,
+        style,
+        containerStyle,
+        insetGrouped = true
+    } = props;
+
+    const isIOS = Platform.OS === 'ios';
+    const isWeb = Platform.OS === 'web';
+    
+    const flat = useFlatSettings() || isWeb;
+    const backgroundColor = flat ? theme.colors.surface : theme.colors.groupped.background;
+
+    return (
+        <FlatSettingsContext.Provider value={flat}>
+        <View 
+            style={[
+                { backgroundColor },
+                style
+            ]}
+        >
+            <View style={containerStyle}>
+                {children}
+            </View>
+        </View>
+        </FlatSettingsContext.Provider>
+    );
+});

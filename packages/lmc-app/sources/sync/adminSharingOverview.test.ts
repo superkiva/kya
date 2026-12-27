@@ -1,0 +1,256 @@
+import * as React from 'react';
+// @ts-ignore - react-test-renderer types are not installed in this workspace
+import { act, create } from 'react-test-renderer';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+const accountMeMock = vi.fn();
+const accountDirectoryMock = vi.fn();
+const listManagedResourcesMock = vi.fn();
+const getCredentialsMock = vi.fn();
+
+vi.mock('./apiAccounts', () => ({
+    accountMe: (...args: unknown[]) => accountMeMock(...args),
+    accountDirectory: (...args: unknown[]) => accountDirectoryMock(...args),
+    listManagedResources: (...args: unknown[]) => listManagedResourcesMock(...args),
+}));
+
+vi.mock('./sync', () => ({
+    sync: {
+        getCredentials: () => getCredentialsMock(),
+    },
+}));
+
+import {
+    __resetAdminSharingOverviewForTest,
+    getAdminSharingOverviewSnapshot,
+    refreshAdminSharingOverview,
+    refreshAdminSharingOverviewIfStale,
+    useCurrentLmcAccount,
+} from './adminSharingOverview';
+
+const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) {
+        await Promise.resolve();
+    }
+};
+
+describe('adminSharingOverview', () => {
+    beforeEach(() => {
+        __resetAdminSharingOverviewForTest();
+        accountMeMock.mockReset();
+        accountDirectoryMock.mockReset();
+        listManagedResourcesMock.mockReset();
+        getCredentialsMock.mockReturnValue({ token: 'tok-admin', secret: 'sec' });
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it('recovers after a transient network error instead of locking into non-admin state', async () => {
+        accountMeMock.mockRejectedValueOnce(new Error('network abort during mobile background wake'));
+        accountDirectoryMock.mockResolvedValue({ accounts: [{ id: 'admin-1', username: 'owner' }, { id: 'member-1', username: 'alice' }] });
+
+        refreshAdminSharingOverview(false);
+        await flushMicrotasks();
+
+        // Must NOT poison state as loaded single-account fallback
+        expect(getAdminSharingOverviewSnapshot().loaded).toBe(false);
+
+        accountMeMock.mockResolvedValueOnce({
+            account: { id: 'admin-1', username: 'owner', role: 'admin', enabled: true, accessVersion: 1 },
+        });
+        listManagedResourcesMock.mockResolvedValueOnce({
+            resources: [
+                {
+                    id: 'sess-1',
+                    kind: 'session',
+                    createdAt: '2026-12-01T00:00:00.000Z',
+                    size: null,
+                    grants: [{ accountId: 'member-1', actions: ['read', 'send'] }],
+                },
+            ],
+        });
+
+        refreshAdminSharingOverview(false);
+        await flushMicrotasks();
+
+        const snap = getAdminSharingOverviewSnapshot();
+        expect(snap.loaded).toBe(true);
+        expect(snap.isAdmin).toBe(true);
+        expect(snap.memberNameById['member-1']).toBe('alice');
+        expect(snap.outboundGrantsBySessionId['sess-1']).toEqual([{ accountId: 'member-1', actions: ['read', 'send'] }]);
+    });
+
+    it('retries listManagedResources on drawer open when an earlier resource fetch failed', async () => {
+        accountMeMock.mockResolvedValue({
+            account: { id: 'admin-1', username: 'owner', role: 'admin', enabled: true, accessVersion: 1 },
+        });
+        accountDirectoryMock.mockResolvedValue({
+            accounts: [{ id: 'admin-1', username: 'owner' }, { id: 'member-2', username: 'bob' }],
+        });
+        listManagedResourcesMock.mockRejectedValueOnce(Object.assign(new Error('502'), { status: 502 }));
+
+        refreshAdminSharingOverview(false);
+        await flushMicrotasks();
+
+        expect(getAdminSharingOverviewSnapshot().isAdmin).toBe(true);
+        expect(getAdminSharingOverviewSnapshot().outboundGrantsBySessionId).toEqual({});
+
+        listManagedResourcesMock.mockResolvedValueOnce({
+            resources: [
+                {
+                    id: 'sess-2',
+                    kind: 'session',
+                    createdAt: '2026-12-01T00:00:00.000Z',
+                    size: null,
+                    grants: [{ accountId: 'member-2', actions: ['read'] }],
+                },
+            ],
+        });
+
+        // Opening the mobile drawer calls refreshAdminSharingOverviewIfStale()
+        refreshAdminSharingOverviewIfStale(60_000);
+        await flushMicrotasks();
+
+        expect(getAdminSharingOverviewSnapshot().outboundGrantsBySessionId['sess-2']).toEqual([{ accountId: 'member-2', actions: ['read'] }]);
+    });
+
+    it('treats explicit HTTP 404 as single-account server without refetch spam', async () => {
+        accountMeMock.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }));
+        accountDirectoryMock.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }));
+
+        refreshAdminSharingOverview(false);
+        await flushMicrotasks();
+
+        const snap = getAdminSharingOverviewSnapshot();
+        expect(snap.loaded).toBe(true);
+        expect(snap.accountId).toBeNull();
+        expect(snap.isAdmin).toBe(false);
+
+        refreshAdminSharingOverview(false);
+        await flushMicrotasks();
+        expect(accountMeMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('populates memberAvatarById and prefers displayName over username while keeping accountUsername intact', async () => {
+        accountMeMock.mockResolvedValueOnce({
+            account: { id: 'admin-1', username: 'owner', role: 'admin', enabled: true, accessVersion: 1 },
+        });
+        accountDirectoryMock.mockResolvedValueOnce({
+            accounts: [
+                { id: 'admin-1', username: 'owner', displayName: 'Owner Display', avatarUrl: 'https://cdn.example/owner.png' },
+                { id: 'member-1', username: 'alice', displayName: 'Alice Lin', avatarUrl: 'https://cdn.example/alice.png' },
+                { id: 'member-2', username: 'bob', displayName: '   ', avatarUrl: null },
+                { id: 'member-3', username: 'carol' },
+            ],
+        });
+        listManagedResourcesMock.mockResolvedValueOnce({ resources: [] });
+
+        refreshAdminSharingOverview(false);
+        await flushMicrotasks();
+
+        const snap = getAdminSharingOverviewSnapshot();
+        expect(snap.accountUsername).toBe('owner');
+        expect(snap.memberNameById).toEqual({
+            'admin-1': 'Owner Display',
+            'member-1': 'Alice Lin',
+            'member-2': 'bob',
+            'member-3': 'carol',
+        });
+        expect(snap.memberAvatarById).toEqual({
+            'admin-1': 'https://cdn.example/owner.png',
+            'member-1': 'https://cdn.example/alice.png',
+        });
+    });
+
+    it('leads memberNameById with adminNote and keeps the username in parentheses when returned for admins', async () => {
+        accountMeMock.mockResolvedValueOnce({
+            account: { id: 'admin-1', username: 'owner', role: 'admin', enabled: true, accessVersion: 1 },
+        });
+        accountDirectoryMock.mockResolvedValueOnce({
+            accounts: [
+                { id: 'admin-1', username: 'owner' },
+                { id: 'member-1', username: 'linmo', adminNote: '林默' },
+            ],
+        });
+        listManagedResourcesMock.mockResolvedValueOnce({ resources: [] });
+
+        refreshAdminSharingOverview(false);
+        await flushMicrotasks();
+
+        const snap = getAdminSharingOverviewSnapshot();
+        expect(snap.memberNameById['admin-1']).toBe('owner');
+        expect(snap.memberNameById['member-1']).toMatch(/^林默[（(]linmo[）)]$/);
+    });
+
+    it('flags a pending account and never asks for the directory; admins are never pending', async () => {
+        accountMeMock.mockResolvedValueOnce({
+            account: { id: 'new-1', username: 'dt_new', role: 'member', enabled: true, accessVersion: 1, approvalPending: true, approvalRequestedAt: 1 },
+        });
+        refreshAdminSharingOverview(true);
+        await flushMicrotasks();
+        let snap = getAdminSharingOverviewSnapshot();
+        expect(snap.loaded).toBe(true);
+        expect(snap.approvalPending).toBe(true);
+        expect(accountDirectoryMock).not.toHaveBeenCalled();
+        expect(listManagedResourcesMock).not.toHaveBeenCalled();
+
+        accountMeMock.mockResolvedValueOnce({
+            account: { id: 'admin-1', username: 'owner', role: 'admin', enabled: true, accessVersion: 1, approvalPending: true },
+        });
+        accountDirectoryMock.mockResolvedValueOnce({ accounts: [] });
+        listManagedResourcesMock.mockResolvedValueOnce({ resources: [] });
+        refreshAdminSharingOverview(true);
+        await flushMicrotasks();
+        snap = getAdminSharingOverviewSnapshot();
+        expect(snap.isAdmin).toBe(true);
+        expect(snap.approvalPending).toBe(false);
+    });
+
+    it('exposes the identity-provider display name next to the username, trimmed, and null when blank or absent', async () => {
+        accountMeMock.mockResolvedValueOnce({
+            account: { id: 'new-1', username: 'sso_user', displayName: '  Alex Rivera  ', role: 'member', enabled: true, accessVersion: 1, approvalPending: true },
+        });
+        refreshAdminSharingOverview(true);
+        await flushMicrotasks();
+        let snap = getAdminSharingOverviewSnapshot();
+        expect(snap.accountUsername).toBe('sso_user');
+        expect(snap.accountDisplayName).toBe('Alex Rivera');
+
+        accountMeMock.mockResolvedValueOnce({
+            account: { id: 'new-2', username: 'pw_user', displayName: '   ', role: 'member', enabled: true, accessVersion: 1, approvalPending: true },
+        });
+        refreshAdminSharingOverview(true);
+        await flushMicrotasks();
+        snap = getAdminSharingOverviewSnapshot();
+        expect(snap.accountDisplayName).toBeNull();
+
+        accountMeMock.mockResolvedValueOnce({
+            account: { id: 'new-3', username: 'plain', displayName: null, role: 'member', enabled: true, accessVersion: 1, approvalPending: true },
+        });
+        refreshAdminSharingOverview(true);
+        await flushMicrotasks();
+        expect(getAdminSharingOverviewSnapshot().accountDisplayName).toBeNull();
+    });
+
+    it('useCurrentLmcAccount returns displayName alongside username', async () => {
+        getCredentialsMock.mockReturnValue({ token: 'tok-1' });
+        accountMeMock.mockResolvedValue({
+            account: { id: 'new-1', username: 'sso_user', displayName: ' Alex Rivera ', role: 'member', enabled: true, accessVersion: 1, approvalPending: true },
+        });
+        const seen: Array<{ username: string | null; displayName: string | null }> = [];
+        function Probe() {
+            const account = useCurrentLmcAccount();
+            seen.push({ username: account.username, displayName: account.displayName });
+            return null;
+        }
+        let tree: any;
+        await act(async () => { tree = create(React.createElement(Probe)); });
+        await act(async () => { await flushMicrotasks(); });
+        expect(seen[seen.length - 1]).toEqual({ username: 'sso_user', displayName: 'Alex Rivera' });
+        await act(async () => tree.unmount());
+    });
+});

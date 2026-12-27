@@ -1,0 +1,386 @@
+import * as React from 'react';
+import { Platform, View } from 'react-native';
+import { InteractionPressable as Pressable } from '@/components/InteractionPressable';
+import { Ionicons } from '@expo/vector-icons';
+import { StyleSheet, useUnistyles } from 'react-native-unistyles';
+import { Item } from '@/components/Item';
+import { ItemGroup } from '@/components/ItemGroup';
+import { ItemList } from '@/components/ItemList';
+import { Text } from '@/components/StyledText';
+import { Typography } from '@/constants/Typography';
+import { useFlatSettings } from '@/components/lmc/settings/flatSettings';
+import { SettingsRowIcon } from '@/components/lmc/settings/settingsPrimitives';
+import { StopSlider } from '@/components/lmc/StopSlider';
+import { SmoothChevron, SmoothCollapsible } from '@/components/lmc/SmoothCollapsible';
+import {
+    getEffortLevelsForModel,
+    getAvailableModels,
+    getCatalogDefaultEffort,
+    getHardcodedPermissionModes,
+    type ModeOption,
+} from '@/components/modelModeOptions';
+import { getPermissionModeShortLabel } from '@/utils/permissionModeLabels';
+import { isFullAutonomyPermissionKey, permissionScale, permissionScaleIndex } from '@/sync/permissionScale';
+import { hapticsLight } from '@/components/haptics';
+import { useAllMachines, useSettingMutable } from '@/sync/storage';
+import {
+    agentKeys,
+    getCodeAgentDefaults,
+    getAgentDefaultOverrideValue,
+    hasAgentDefaultOverride,
+    resolveAgentDefaultConfig,
+    setAgentDefaultOverride,
+    type AgentDefaultField,
+    type AgentKey,
+} from '@/sync/agentDefaults';
+import { getHarnessName, isRetiredHarness } from '@/utils/harnessCatalog';
+import { SettingsMenuHost, SettingsSelect, type SelectOption } from '@/components/lmc/SettingsSelect';
+import { t } from '@/text';
+import { Modal } from '@/modal';
+import { newestModelCatalogs } from '@/sync/modelCatalogMetadata';
+import { useCurrentLmcAccount } from '@/sync/adminSharingOverview';
+import { openBotTriggersDialog } from '@/components/lmc/BotTriggersDialog';
+import { openCustomCliEnginesDialog } from '@/components/lmc/CustomCliEnginesDialog';
+import { getCurrentLanguage, isChineseLanguage } from '@/text';
+
+/** Sentinels for the two menu rows that are not one of the agent's own modes. */
+const INHERIT = '\u0000default';
+const CUSTOM = '\u0000custom';
+
+type FieldConfig = {
+    field: AgentDefaultField;
+    title: string;
+    icon: keyof typeof Ionicons.glyphMap;
+    options: ModeOption[];
+    codeDefaultKey: string | null;
+};
+
+const agentLabels: Record<AgentKey, string> = {
+    claude: getHarnessName('claude'),
+    codex: getHarnessName('codex'),
+    gemini: getHarnessName('gemini'),
+    openclaw: getHarnessName('openclaw'),
+    agy: getHarnessName('agy'),
+};
+
+// A retired harness keeps its stored defaults — the schema still carries them,
+// and "Reset all" still clears them — but there is nothing to configure for an
+// agent you can no longer start a session with.
+const configurableAgentKeys = agentKeys.filter((agent) => !isRetiredHarness(agent));
+
+function optionName(options: ModeOption[], key: string | null | undefined): string {
+    if (!key) return t('localFeatures.none');
+    return options.find((option) => option.key === key)?.name ?? key;
+}
+
+function PermissionDefaultSliderItem(props: {
+    agent: AgentKey;
+    title: string;
+    scale: ModeOption[];
+    selectedIndex: number;
+    hasOverride: boolean;
+    onSelect: (modeKey: string) => void;
+    onReset: () => void;
+    showDivider?: boolean;
+}) {
+    const { theme } = useUnistyles();
+    const flat = useFlatSettings();
+    const activeMode = props.scale[props.selectedIndex] ?? props.scale[0];
+
+    return (
+        <>
+            <View
+                style={[
+                    sliderRowStyles.wrapper,
+                    flat && sliderRowStyles.wrapperFlat,
+                    !flat && props.showDivider && {
+                        borderBottomWidth: StyleSheet.hairlineWidth,
+                        borderBottomColor: theme.colors.divider,
+                    },
+                ]}
+            >
+                <StopSlider
+                    compact
+                    title={props.title}
+                    leadingIcon={<SettingsRowIcon name="shield-checkmark-outline" tone="accent" />}
+                    valueLabel={activeMode?.name ?? ''}
+                    description={activeMode?.description}
+                    stepLabels={props.scale.map((mode) => getPermissionModeShortLabel(mode) ?? mode.name)}
+                    tone="permission"
+                    cautionAtEnd={isFullAutonomyPermissionKey(props.scale[props.scale.length - 1]?.key)}
+                    headerRight={props.hasOverride ? (
+                        <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={t('localFeatures.permissionResetDefault')}
+                            onPress={() => {
+                                hapticsLight();
+                                props.onReset();
+                            }}
+                            hitSlop={6}
+                            style={({ pressed }) => [
+                                sliderRowStyles.resetPill,
+                                { backgroundColor: theme.colors.surfaceHighest },
+                                pressed && { opacity: 0.7 },
+                            ]}
+                        >
+                            <Ionicons name="refresh" size={11} color={theme.colors.textSecondary} />
+                            <Text style={sliderRowStyles.resetPillText}>
+                                {t('localFeatures.permissionResetDefault')}
+                            </Text>
+                        </Pressable>
+                    ) : (
+                        <Text style={sliderRowStyles.defaultTag}>
+                            {t('localFeatures.permissionUsingDefault')}
+                        </Text>
+                    )}
+                    count={props.scale.length}
+                    index={props.selectedIndex}
+                    onChange={(nextIdx) => {
+                        const picked = props.scale[nextIdx];
+                        if (!picked) return;
+                        hapticsLight();
+                        props.onSelect(picked.key);
+                    }}
+                />
+            </View>
+            {flat && props.showDivider && (
+                <View style={{ height: StyleSheet.hairlineWidth, backgroundColor: theme.colors.divider, opacity: 0.55, marginHorizontal: 12 }} />
+            )}
+        </>
+    );
+}
+
+const sliderRowStyles = StyleSheet.create((theme) => ({
+    wrapper: {
+        paddingHorizontal: 16,
+        paddingVertical: 12,
+    },
+    wrapperFlat: {
+        paddingHorizontal: 12,
+        paddingVertical: 12,
+    },
+    resetPill: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 3,
+        paddingHorizontal: 7,
+        paddingVertical: 2.5,
+        borderRadius: 999,
+        ...Platform.select({
+            web: { cursor: 'pointer', userSelect: 'none' } as any,
+            default: {},
+        }),
+    },
+    resetPillText: {
+        fontSize: 11,
+        lineHeight: 15,
+        color: theme.colors.textSecondary,
+        ...Typography.default('semiBold'),
+    },
+    defaultTag: {
+        fontSize: 11,
+        lineHeight: 15,
+        color: theme.colors.textSecondary,
+        ...Typography.default(),
+    },
+}));
+
+export default function AgentsSettingsScreen({ onNavigate }: { onNavigate?: () => void } = {}) {
+    const { theme } = useUnistyles();
+    const currentAccount = useCurrentLmcAccount();
+    const isZh = isChineseLanguage(getCurrentLanguage());
+    const canManageBotTriggers = currentAccount.isAdmin || currentAccount.role === null;
+    const [agentDefaultOverrides, setAgentDefaultOverrides] = useSettingMutable('agentDefaultOverrides');
+    const machines = useAllMachines({ includeOffline: true });
+    const catalogMetadata = React.useMemo(() => ({
+        path: '', host: '',
+        modelCatalogs: newestModelCatalogs(machines.map(machine => machine.metadata)),
+    }), [machines]);
+    const [extensionsOpen, setExtensionsOpen] = React.useState(false);
+
+    const updateOverride = React.useCallback((
+        agent: AgentKey,
+        field: AgentDefaultField,
+        value: string | null,
+    ) => {
+        setAgentDefaultOverrides(setAgentDefaultOverride(agentDefaultOverrides, agent, field, value));
+    }, [agentDefaultOverrides, setAgentDefaultOverrides]);
+
+    const editCustomCodexModel = React.useCallback(async (currentValue?: string) => {
+        const value = await Modal.prompt(
+            t('localFeatures.customCodex'),
+            t('localFeatures.modelHint'),
+            {
+                defaultValue: currentValue ?? '',
+                placeholder: 'model-id',
+                confirmText: t('common.save'),
+            },
+        );
+        const model = value?.trim();
+        if (model) {
+            updateOverride('codex', 'modelMode', model);
+        }
+    }, [updateOverride]);
+
+    const renderField = (agent: AgentKey, config: FieldConfig) => {
+        const effectiveDefaults = resolveAgentDefaultConfig(agentDefaultOverrides, agent, undefined, catalogMetadata.modelCatalogs);
+        const effectiveValue = effectiveDefaults[config.field] ?? (config.field === 'effortLevel' ? getCatalogDefaultEffort(agent, effectiveDefaults.modelMode, catalogMetadata, null) ?? null : null);
+        const overrideValue = getAgentDefaultOverrideValue(agentDefaultOverrides, agent, config.field);
+        const hasOverride = hasAgentDefaultOverride(agentDefaultOverrides, agent, config.field);
+
+        if (config.field === 'permissionMode') {
+            const scale = permissionScale(agent, config.options);
+            const scaleIdx = scale ? permissionScaleIndex(scale, effectiveValue) : -1;
+            if (scale && scale.length >= 2) {
+                return (
+                    <PermissionDefaultSliderItem
+                        key={`${agent}-${config.field}`}
+                        agent={agent}
+                        title={config.title}
+                        scale={scale}
+                        selectedIndex={scaleIdx >= 0 ? scaleIdx : 0}
+                        hasOverride={hasOverride}
+                        onSelect={(modeKey) => updateOverride(agent, 'permissionMode', modeKey)}
+                        onReset={() => updateOverride(agent, 'permissionMode', null)}
+                    />
+                );
+            }
+        }
+
+        const offersCustomModel = agent === 'codex' && config.field === 'modelMode';
+        const isCustomCodexModel = offersCustomModel
+            && Boolean(overrideValue)
+            && !config.options.some((option) => option.key === overrideValue);
+
+        const options: SelectOption<string>[] = [
+            {
+                value: INHERIT,
+                // Named rather than described: the row's value is what you read
+                // the list for, and "Default" alone does not say which model.
+                label: `${t('localFeatures.defaultLabel')} (${optionName(config.options, effectiveValue)})`,
+            },
+            ...config.options.map((option) => ({
+                value: option.key,
+                label: option.name,
+                description: option.description ?? undefined,
+            })),
+            ...(offersCustomModel ? [{
+                value: CUSTOM,
+                label: isCustomCodexModel ? overrideValue! : t('localFeatures.customModel'),
+                description: isCustomCodexModel ? undefined : t('localFeatures.modelId'),
+            }] : []),
+        ];
+
+        const selected = !hasOverride ? INHERIT : isCustomCodexModel ? CUSTOM : (overrideValue ?? INHERIT);
+
+        return (
+            <Item
+                key={`${agent}-${config.field}`}
+                title={config.title}
+                icon={<SettingsRowIcon name={config.icon} />}
+                rightElement={
+                    <SettingsSelect
+                        value={selected}
+                        options={options}
+                        onChange={(value) => {
+                            if (value === CUSTOM) editCustomCodexModel(isCustomCodexModel ? overrideValue : undefined);
+                            else updateOverride(agent, config.field, value === INHERIT ? null : value);
+                        }}
+                    />
+                }
+            />
+        );
+    };
+
+    return (
+        <SettingsMenuHost>
+            <ItemList style={{ paddingTop: 0 }}>
+                <ItemGroup
+                    title={t('localFeatures.defaults')}
+                >
+                    <Item
+                        title={t('localFeatures.clearOverrides')}
+                        subtitle={t('localFeatures.clearDescription')}
+                        icon={<SettingsRowIcon name="refresh-outline" tone="neutral" />}
+                        onPress={() => { setAgentDefaultOverrides({}); }}
+                        disabled={Object.keys(agentDefaultOverrides).length === 0}
+                        showChevron={false}
+                    />
+                </ItemGroup>
+
+                {configurableAgentKeys.map((agent) => {
+                    const codeDefaults = getCodeAgentDefaults(agent, undefined, catalogMetadata.modelCatalogs);
+                    const effectiveDefaults = resolveAgentDefaultConfig(agentDefaultOverrides, agent, undefined, catalogMetadata.modelCatalogs);
+                    const permissionOptions = getHardcodedPermissionModes(agent, t);
+                    const modelOptions = getAvailableModels(agent, catalogMetadata, t, effectiveDefaults.modelMode).filter((option) => option.key !== 'default');
+                    const effortOptions = getEffortLevelsForModel(agent, effectiveDefaults.modelMode, catalogMetadata, t);
+                    const fields: FieldConfig[] = [
+                        {
+                            field: 'permissionMode',
+                            title: t('localFeatures.permission'),
+                            icon: 'shield-checkmark-outline',
+                            options: permissionOptions,
+                            codeDefaultKey: codeDefaults.permissionMode,
+                        },
+                        ...(modelOptions.length > 0 ? [{
+                            field: 'modelMode' as const,
+                            title: t('localFeatures.model'),
+                            icon: 'hardware-chip-outline' as const,
+                            options: modelOptions,
+                            codeDefaultKey: codeDefaults.modelMode,
+                        }] : []),
+                        ...(effortOptions.length > 0 ? [{
+                            field: 'effortLevel' as const,
+                            title: t('localFeatures.effort'),
+                            icon: 'speedometer-outline' as const,
+                            options: effortOptions,
+                            codeDefaultKey: codeDefaults.effortLevel,
+                        }] : []),
+                    ];
+
+                    return (
+                        <ItemGroup key={agent} title={agentLabels[agent]}>
+                            {fields.map((field) => renderField(agent, field))}
+                        </ItemGroup>
+                    );
+                })}
+
+                <ItemGroup>
+                    <View testID="agents-extensions">
+                        <Item
+                            title={isZh ? '扩展与自动化' : 'Extensions & Automation'}
+                            subtitle={canManageBotTriggers
+                                ? (isZh ? '自定义 CLI 引擎与外部事件触发器' : 'Custom CLI engines and external event triggers')
+                                : (isZh ? '自定义 CLI 引擎' : 'Custom CLI engines')}
+                            icon={<SettingsRowIcon name="extension-puzzle-outline" />}
+                            showChevron={false}
+                            showDivider={extensionsOpen}
+                            rightElement={<SmoothChevron expanded={extensionsOpen} mode="down-up" size={16} color={theme.colors.groupped.chevron} />}
+                            onPress={() => setExtensionsOpen((open) => !open)}
+                        />
+                    </View>
+                    <SmoothCollapsible expanded={extensionsOpen} unmountWhenCollapsed>
+                        <Item
+                            title={isZh ? '自定义 CLI 引擎插件' : 'Custom CLI Agent Engines'}
+                            subtitle={isZh ? '接入 Qwen Code / Kimi CLI / OpenCode / Gemini CLI 或任意终端 Agent' : 'Plug in Qwen Code, Kimi CLI, OpenCode, Gemini CLI, or custom CLI agents'}
+                            subtitleLines={0}
+                            icon={<SettingsRowIcon name="terminal-outline" tone="accent" />}
+                            onPress={openCustomCliEnginesDialog}
+                            showDivider={canManageBotTriggers}
+                        />
+                        {canManageBotTriggers && (
+                            <Item
+                                title={isZh ? '外部事件触发器（Webhook / 机器人）' : 'External Event Bot Triggers'}
+                                subtitle={isZh ? '钉钉 / 云效 / GitHub 事件自动拉起 Worktree 与 Agent 会话' : 'DingTalk / Yunxiao / GitHub webhooks auto-spawn Worktree + Agent sessions'}
+                                subtitleLines={0}
+                                icon={<SettingsRowIcon name="git-network-outline" tone="warning" />}
+                                onPress={openBotTriggersDialog}
+                                showDivider={false}
+                            />
+                        )}
+                    </SmoothCollapsible>
+                </ItemGroup>
+            </ItemList>
+        </SettingsMenuHost>
+    );
+}

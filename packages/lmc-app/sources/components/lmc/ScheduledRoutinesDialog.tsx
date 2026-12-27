@@ -1,0 +1,974 @@
+import * as React from 'react';
+import { Platform, ScrollView, TextInput, View } from 'react-native';
+import { InteractionPressable as Pressable } from '@/components/InteractionPressable';
+import { Ionicons } from '@expo/vector-icons';
+import { useUnistyles } from 'react-native-unistyles';
+import { Text } from '@/components/StyledText';
+import { StableTabLabel } from '@/components/ui/StableTabLabel';
+import { Typography } from '@/constants/Typography';
+import { Modal } from '@/modal';
+import { t } from '@/text';
+import { storage, useAllSessions, useSetting } from '@/sync/storage';
+import { sync } from '@/sync/sync';
+import { machineResumeSession } from '@/sync/ops';
+import {
+    adminDeleteRoutine,
+    adminToggleRoutine,
+    fetchAdminRoutinesSummary,
+    readRoutinesFromServerKv,
+    readWindowsTasksFromServerKv,
+    writeRoutinesToServerKv,
+    type AdminRoutinesSummary,
+    type WindowsScheduledTask,
+} from '@/sync/scheduledRoutinesKv';
+import { useAdminSharingOverview } from '@/sync/adminSharingOverview';
+import { formatMemberUsernameWithNote } from '@/utils/lmc/memberDisplayName';
+import type { ScheduledRoutine } from '@/sync/settings';
+import { getSessionName } from '@/utils/sessionUtils';
+import { useNavigateToSession } from '@/hooks/useNavigateToSession';
+import { UtilityDialog } from './UtilityDialog';
+import { MissionsDashboard } from './MissionsDashboard';
+import { MissionSegmented } from './missionUi';
+import { countPendingApprovals } from './missionsViewModel';
+import { useMissions } from '@/sync/missionsStore';
+import { uiDialog, uiStableGutter } from '@/components/ui/tokens';
+import { lmcColors } from './lmcColors';
+import {
+    buildAgentSchedulePrompt,
+    computeRoutineBucket,
+    detectSessionSchedules,
+    formatNextRunLabel,
+    formatRoutineScheduleSummary,
+    formatTimeOfDay,
+    isValidTimeZone,
+    parseCronExpression,
+    parseTimeOfDay,
+} from '@/utils/lmc/scheduledRoutines';
+
+type DraftRoutine = {
+    id: string | null;
+    title: string;
+    sessionId: string;
+    kind: 'interval' | 'daily' | 'weekdays' | 'cron';
+    intervalMinutes: string;
+    hour: string;
+    minute: string;
+    cronExpression: string;
+    timezone: string;
+    maxRuns: string;
+    prompt: string;
+};
+
+function makeEmptyDraft(defaultSessionId: string): DraftRoutine {
+    return {
+        id: null,
+        title: '',
+        sessionId: defaultSessionId,
+        kind: 'daily',
+        intervalMinutes: '60',
+        hour: '9',
+        minute: '0',
+        cronExpression: '0 9 * * 1-5',
+        timezone: '',
+        maxRuns: '',
+        prompt: '',
+    };
+}
+
+export type ScheduledRoutinesTab = 'missions' | 'mine' | 'team';
+
+export const ScheduledRoutinesDialog = React.memo(function ScheduledRoutinesDialog({
+    onClose,
+    initialTab = 'mine',
+    focusMissionId,
+}: {
+    onClose?: () => void;
+    initialTab?: ScheduledRoutinesTab;
+    focusMissionId?: string;
+}) {
+    const { theme } = useUnistyles();
+    const colors = lmcColors(theme);
+    const navigateToSession = useNavigateToSession();
+    const routines = useSetting('scheduledRoutines');
+    const lockedSessionIds = useSetting('lockedSessionIds');
+    const allSessions = useAllSessions();
+    const lockedSet = React.useMemo(() => new Set(lockedSessionIds), [lockedSessionIds]);
+
+    const eligibleSessions = React.useMemo(() => (
+        allSessions
+            .filter((s) => !s.shared && !lockedSet.has(s.id))
+            .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+            .slice(0, 30)
+    ), [allSessions, lockedSet]);
+
+    const sessionMap = React.useMemo(() => {
+        const map = new Map(allSessions.map((s) => [s.id, s]));
+        return map;
+    }, [allSessions]);
+
+    const detected = React.useMemo(() => {
+        const state = storage.getState();
+        return detectSessionSchedules(state.sessions, state.sessionMessages, lockedSet);
+    }, [allSessions, lockedSet]);
+
+    const [draft, setDraft] = React.useState<DraftRoutine | null>(null);
+    const [notice, setNotice] = React.useState<string | null>(null);
+    const adminOverview = useAdminSharingOverview(allSessions.length);
+    const canViewTeam = adminOverview.isAdmin || adminOverview.isCoAdmin;
+    const [viewMode, setViewMode] = React.useState<ScheduledRoutinesTab>(initialTab);
+    const pendingApprovals = countPendingApprovals(useMissions(30_000).missions);
+    const [teamSummary, setTeamSummary] = React.useState<AdminRoutinesSummary | null>(null);
+    const [teamLoading, setTeamLoading] = React.useState(false);
+    const [windowsTasks, setWindowsTasks] = React.useState<WindowsScheduledTask[]>([]);
+    const now = Date.now();
+
+    React.useEffect(() => {
+        let alive = true;
+        readWindowsTasksFromServerKv().then((list) => {
+            if (alive) setWindowsTasks(list);
+        }).catch(() => {});
+        return () => { alive = false; };
+    }, []);
+
+    const loadTeamSummary = React.useCallback(async () => {
+        if (!canViewTeam) return;
+        setTeamLoading(true);
+        try {
+            const summary = await fetchAdminRoutinesSummary();
+            if (summary) setTeamSummary(summary);
+        } finally {
+            setTeamLoading(false);
+        }
+    }, [canViewTeam]);
+
+    React.useEffect(() => {
+        if (canViewTeam && viewMode === 'team') {
+            void loadTeamSummary();
+        }
+    }, [canViewTeam, viewMode, loadTeamSummary]);
+
+    React.useEffect(() => {
+        let cancelled = false;
+        void readRoutinesFromServerKv().then((kvState) => {
+            if (cancelled || !kvState) return;
+            const current = storage.getState().settings.scheduledRoutines ?? [];
+            if (!kvState.exists && current.length > 0) {
+                void writeRoutinesToServerKv(current);
+            } else if (kvState.exists && JSON.stringify(kvState.routines) !== JSON.stringify(current)) {
+                sync.applySettings({ scheduledRoutines: kvState.routines });
+            }
+        }).catch(() => {});
+        return () => { cancelled = true; };
+    }, []);
+
+    const showNotice = React.useCallback((text: string) => {
+        setNotice(text);
+        setTimeout(() => setNotice((curr) => (curr === text ? null : curr)), 2600);
+    }, []);
+
+    const openCreate = () => {
+        const currentViewing = storage.getState().currentViewingSessionId;
+        const defaultId = (currentViewing && !lockedSet.has(currentViewing))
+            ? currentViewing
+            : (eligibleSessions[0]?.id ?? '');
+        setDraft(makeEmptyDraft(defaultId));
+    };
+
+    const openEdit = (routine: ScheduledRoutine) => {
+        const { hour, minute } = parseTimeOfDay(routine.timeOfDay);
+        setDraft({
+            id: routine.id,
+            title: routine.title,
+            sessionId: routine.sessionId,
+            kind: routine.scheduleKind,
+            intervalMinutes: String(routine.intervalMinutes ?? 60),
+            hour: String(hour),
+            minute: String(minute),
+            cronExpression: routine.cronExpression ?? '0 9 * * 1-5',
+            timezone: routine.timezone ?? '',
+            maxRuns: typeof routine.maxRuns === 'number' && routine.maxRuns > 0 ? String(routine.maxRuns) : '',
+            prompt: routine.prompt,
+        });
+    };
+
+    const isDraftValid = React.useMemo(() => {
+        if (!draft) return false;
+        if (!draft.title.trim() || !draft.prompt.trim() || !draft.sessionId) return false;
+        if (draft.kind === 'cron') {
+            if (!parseCronExpression(draft.cronExpression)) return false;
+            if (!isValidTimeZone(draft.timezone)) return false;
+        } else if (draft.kind === 'daily' || draft.kind === 'weekdays') {
+            if (!isValidTimeZone(draft.timezone)) return false;
+        }
+        return true;
+    }, [draft]);
+
+    const saveDraft = () => {
+        if (!draft || !isDraftValid) return;
+        const title = draft.title.trim();
+        const prompt = draft.prompt.trim();
+
+        const intervalMinutes = Math.max(5, Math.min(1440, parseInt(draft.intervalMinutes, 10) || 60));
+        const hour = Math.max(0, Math.min(23, parseInt(draft.hour, 10) || 0));
+        const minute = Math.max(0, Math.min(59, parseInt(draft.minute, 10) || 0));
+        const timeOfDay = formatTimeOfDay(hour, minute);
+        const cronExpression = draft.kind === 'cron' ? draft.cronExpression.trim() : undefined;
+        const timezone = draft.timezone.trim() || undefined;
+        const parsedMaxRuns = parseInt(draft.maxRuns.trim(), 10);
+        const maxRuns = Number.isInteger(parsedMaxRuns) && parsedMaxRuns >= 1 ? Math.min(10000, parsedMaxRuns) : null;
+        const nowTs = Date.now();
+
+        const next: ScheduledRoutine[] = draft.id
+            ? routines.map((item) => item.id === draft.id ? {
+                ...item,
+                title,
+                sessionId: draft.sessionId,
+                scheduleKind: draft.kind,
+                intervalMinutes,
+                timeOfDay,
+                cronExpression,
+                timezone,
+                maxRuns,
+                prompt,
+            } : item)
+            : [
+                {
+                    id: `rt_${nowTs}_${Math.random().toString(36).slice(2, 7)}`,
+                    title,
+                    sessionId: draft.sessionId,
+                    scheduleKind: draft.kind,
+                    intervalMinutes,
+                    timeOfDay,
+                    cronExpression,
+                    timezone,
+                    maxRuns,
+                    runCount: 0,
+                    createdAt: nowTs,
+                    prompt,
+                    enabled: true,
+                    lastRunAt: draft.kind === 'interval' ? nowTs : null,
+                    lastBucket: draft.kind === 'interval'
+                        ? computeRoutineBucket({
+                            id: 'init',
+                            title,
+                            sessionId: draft.sessionId,
+                            prompt,
+                            scheduleKind: 'interval',
+                            intervalMinutes,
+                            enabled: true,
+                        }, nowTs)
+                        : null,
+                    lastStatus: null,
+                    lastError: null,
+                },
+                ...routines,
+            ];
+        sync.applySettings({ scheduledRoutines: next });
+        void writeRoutinesToServerKv(next);
+        setDraft(null);
+    };
+
+    const toggleEnabled = (id: string) => {
+        const next = routines.map((item) => {
+            if (item.id !== id) return item;
+            const nextEnabled = !item.enabled;
+            const resetRuns = nextEnabled
+                && typeof item.maxRuns === 'number'
+                && item.maxRuns > 0
+                && (item.runCount ?? 0) >= item.maxRuns;
+            return { ...item, enabled: nextEnabled, runCount: resetRuns ? 0 : item.runCount };
+        });
+        sync.applySettings({ scheduledRoutines: next });
+        void writeRoutinesToServerKv(next);
+    };
+
+    const deleteRoutine = (id: string) => {
+        const next = routines.filter((item) => item.id !== id);
+        sync.applySettings({ scheduledRoutines: next });
+        void writeRoutinesToServerKv(next);
+    };
+
+    const runNow = (routine: ScheduledRoutine) => {
+        const ts = Date.now();
+        const session = sessionMap.get(routine.sessionId);
+        const next = routines.map((item) => item.id === routine.id
+            ? { ...item, lastRunAt: ts, lastStage: session && !session.active ? ('waking' as const) : ('dispatched' as const), lastError: null }
+            : item);
+        sync.applySettings({ scheduledRoutines: next });
+        void writeRoutinesToServerKv(next);
+        void (async () => {
+            try {
+                if (session && !session.active && session.metadata?.machineId) {
+                    const wake = await machineResumeSession({
+                        machineId: session.metadata.machineId,
+                        sessionId: routine.sessionId,
+                    });
+                    if (wake.type !== 'success') {
+                        const errMsg = wake.type === 'error' ? wake.errorMessage : '目标会话唤醒失败';
+                        const failed = (storage.getState().settings.scheduledRoutines ?? []).map((item) =>
+                            item.id === routine.id ? { ...item, lastStatus: 'error' as const, lastStage: 'error' as const, lastError: errMsg.slice(0, 300) } : item);
+                        sync.applySettings({ scheduledRoutines: failed });
+                        void writeRoutinesToServerKv(failed);
+                        showNotice(`唤醒失败：${errMsg}`);
+                        return;
+                    }
+                }
+                await sync.sendMessage(routine.sessionId, routine.prompt, { source: 'chat' });
+            } catch (error) {
+                const errMsg = error instanceof Error ? error.message : String(error);
+                showNotice(`触发失败：${errMsg}`);
+            }
+        })();
+        showNotice(session && !session.active ? '正在唤醒已归档会话并触发执行…' : t('lmc.workspace.routinesTriggered'));
+    };
+
+    const pushToAgent = (routine: ScheduledRoutine) => {
+        const prompt = buildAgentSchedulePrompt(routine);
+        void sync.sendMessage(routine.sessionId, prompt, { source: 'chat' });
+        showNotice(t('lmc.workspace.routinesTriggered'));
+    };
+
+    const inputStyle = {
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: theme.colors.surface,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        fontSize: 13.5,
+        color: theme.colors.text,
+        ...Typography.default(),
+        ...(Platform.OS === 'web' ? ({ outlineStyle: 'none' } as any) : {}),
+    };
+
+    return (
+        <UtilityDialog title={t('lmc.workspace.routinesTitle')} onClose={onClose} maxWidth={uiDialog.workspaceWidth} testID="scheduled-routines-dialog">
+            <View style={{ paddingHorizontal: 16, paddingTop: 10, paddingBottom: viewMode === 'missions' ? 10 : 0 }}>
+                <MissionSegmented
+                    testID="routines-scope"
+                    value={viewMode}
+                    onChange={setViewMode}
+                    options={[
+                        { value: 'missions', label: t('lmc.missions.tabMissions'), badge: pendingApprovals },
+                        { value: 'mine', label: t('lmc.missions.tabRoutines', { count: routines.length }) },
+                        ...(canViewTeam ? [{ value: 'team' as const, label: t('lmc.missions.tabTeam') }] : []),
+                    ]}
+                />
+            </View>
+            {viewMode === 'missions' ? (
+                <MissionsDashboard
+                    focusMissionId={focusMissionId}
+                    onOpenSession={(sessionId) => {
+                        onClose?.();
+                        navigateToSession(sessionId);
+                    }}
+                />
+            ) : (
+                <>
+            <View style={{ paddingHorizontal: 16, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: theme.colors.divider, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                {!canViewTeam && (
+                    <Text style={{ fontSize: 12.5, color: theme.colors.textSecondary, flex: 1, ...Typography.default() }}>
+                        {notice ?? `${routines.length} · ${t('lmc.workspace.routinesSaved')}`}
+                    </Text>
+                )}
+                {canViewTeam && (
+                    <Text style={{ fontSize: 12, color: theme.colors.textSecondary, flex: 1, ...Typography.default() }}>
+                        {notice ?? (viewMode === 'team'
+                            ? (teamSummary ? `共 ${teamSummary.totalAccounts} 个账号 · ${teamSummary.totalEnabled}/${teamSummary.totalRoutines} 条启用中` : (teamLoading ? '正在加载全员定时任务…' : '按账号汇总展示'))
+                            : `${routines.filter((r) => r.enabled).length}/${routines.length} 条启用 · 服务端持久化`)}
+                    </Text>
+                )}
+                {viewMode === 'team' && canViewTeam ? (
+                    <Pressable
+                        testID="routines-team-refresh"
+                        onPress={() => void loadTeamSummary()}
+                        style={({ pressed }) => ({
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 5,
+                            paddingHorizontal: 11,
+                            paddingVertical: 6,
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            backgroundColor: theme.colors.surface,
+                            opacity: pressed || teamLoading ? 0.65 : 1,
+                        })}
+                    >
+                        <Ionicons name="refresh" size={14} color={theme.colors.textSecondary} />
+                        <Text style={{ fontSize: 12.5, color: theme.colors.text, ...Typography.default('semiBold') }}>刷新</Text>
+                    </Pressable>
+                ) : (
+                    <Pressable
+                        testID="routines-new-button"
+                        onPress={openCreate}
+                        style={({ pressed }) => ({
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 6,
+                            paddingHorizontal: 12,
+                            paddingVertical: 7,
+                            borderRadius: 10,
+                            backgroundColor: colors.brand,
+                            opacity: pressed ? 0.8 : 1,
+                        })}
+                    >
+                        <Ionicons name="add" size={16} color={colors.onBrand} />
+                        <Text style={{ fontSize: 13, color: colors.onBrand, ...Typography.default('semiBold') }}>
+                            {t('lmc.workspace.routinesNew')}
+                        </Text>
+                    </Pressable>
+                )}
+            </View>
+
+            <ScrollView style={[{ flex: 1 }, Platform.OS === 'web' && uiStableGutter]} contentContainerStyle={{ padding: 16, gap: 14 }}>
+                {canViewTeam && viewMode === 'team' ? (
+                    <View testID="routines-team-summary-list" style={{ gap: 12 }}>
+                        {teamLoading && !teamSummary ? (
+                            <Text style={{ fontSize: 13, color: theme.colors.textSecondary, textAlign: 'center', paddingVertical: 20, ...Typography.default() }}>
+                                正在汇总全员持久化定时任务…
+                            </Text>
+                        ) : !teamSummary || teamSummary.accounts.length === 0 ? (
+                            <Text style={{ fontSize: 13, color: theme.colors.textSecondary, textAlign: 'center', paddingVertical: 20, ...Typography.default() }}>
+                                暂无任何账号配置持久化定时任务
+                            </Text>
+                        ) : (
+                            teamSummary.accounts.map((group) => {
+                                const displayName = formatMemberUsernameWithNote(group.username, group.adminNote) || group.accountId;
+                                const roleLabel = group.role === 'admin' ? '管理员' : group.role === 'co_admin' ? '协管员' : '成员';
+                                return (
+                                    <View
+                                        key={group.accountId}
+                                        testID={`routines-team-account-${group.accountId}`}
+                                        style={{
+                                            borderRadius: 14,
+                                            borderWidth: 1,
+                                            borderColor: colors.border,
+                                            backgroundColor: theme.colors.surfaceHigh,
+                                            padding: 14,
+                                            gap: 10,
+                                        }}
+                                    >
+                                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                            <Ionicons name="person-circle-outline" size={18} color={colors.brand} />
+                                            <Text numberOfLines={1} style={{ flex: 1, fontSize: 14, color: theme.colors.text, ...Typography.default('semiBold') }}>
+                                                {displayName}
+                                            </Text>
+                                            <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: colors.subtle }}>
+                                                <Text style={{ fontSize: 11, color: theme.colors.textSecondary, ...Typography.default('semiBold') }}>
+                                                    {group.isSelf ? `${roleLabel} · 本人` : roleLabel}
+                                                </Text>
+                                            </View>
+                                            <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: group.enabledCount > 0 ? 'rgba(22, 163, 74, 0.14)' : colors.subtle }}>
+                                                <Text style={{ fontSize: 11, color: group.enabledCount > 0 ? '#16A34A' : theme.colors.textSecondary, ...Typography.default('semiBold') }}>
+                                                    {group.enabledCount}/{group.totalCount} 启用
+                                                </Text>
+                                            </View>
+                                        </View>
+                                        <View style={{ gap: 8 }}>
+                                            {group.routines.map((routine) => {
+                                                const sess = sessionMap.get(routine.sessionId);
+                                                const sessLabel = sess ? getSessionName(sess) : routine.sessionId;
+                                                return (
+                                                    <View
+                                                        key={`${group.accountId}:${routine.id}`}
+                                                        style={{
+                                                            borderRadius: 10,
+                                                            borderWidth: 1,
+                                                            borderColor: theme.colors.divider,
+                                                            backgroundColor: theme.colors.surface,
+                                                            padding: 10,
+                                                            gap: 4,
+                                                            opacity: routine.enabled ? 1 : 0.65,
+                                                        }}
+                                                    >
+                                                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                                            <Text numberOfLines={1} style={{ flex: 1, fontSize: 13.5, color: theme.colors.text, ...Typography.default('semiBold') }}>
+                                                                {routine.title}
+                                                            </Text>
+                                                            <Pressable
+                                                                onPress={() => {
+                                                                    void adminToggleRoutine(group.accountId, routine.id, !routine.enabled).then((ok) => {
+                                                                        if (ok) {
+                                                                            showNotice(routine.enabled ? '已暂停该定时任务' : '已启用该定时任务');
+                                                                            void loadTeamSummary();
+                                                                        }
+                                                                    });
+                                                                }}
+                                                                style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: routine.enabled ? 'rgba(22, 163, 74, 0.14)' : colors.subtle }}
+                                                            >
+                                                                <Text style={{ fontSize: 10.5, color: routine.enabled ? '#16A34A' : theme.colors.textSecondary, ...Typography.default('semiBold') }}>
+                                                                    {routine.enabled ? 'ON' : 'OFF'}
+                                                                </Text>
+                                                            </Pressable>
+                                                            <Pressable
+                                                                onPress={() => {
+                                                                    void adminDeleteRoutine(group.accountId, routine.id).then((ok) => {
+                                                                        if (ok) {
+                                                                            showNotice('已删除该定时任务');
+                                                                            void loadTeamSummary();
+                                                                        }
+                                                                    });
+                                                                }}
+                                                                style={{ width: 24, height: 24, borderRadius: 6, alignItems: 'center', justifyContent: 'center' }}
+                                                            >
+                                                                <Ionicons name="trash-outline" size={14} color={theme.colors.status.error} />
+                                                            </Pressable>
+                                                        </View>
+                                                        <Text style={{ fontSize: 11.5, color: theme.colors.textSecondary, ...Typography.default() }}>
+                                                            {sessLabel} · {formatRoutineScheduleSummary(routine)} · {t('lmc.workspace.routinesNextRun', { time: formatNextRunLabel(routine, now) })}
+                                                        </Text>
+                                                        <Text numberOfLines={2} style={{ fontSize: 12, color: theme.colors.textSecondary, ...Typography.default() }}>
+                                                            {routine.prompt}
+                                                        </Text>
+                                                        {routine.lastStatus === 'error' && !!routine.lastError && (
+                                                            <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.status.error, ...Typography.default() }}>
+                                                                上次异常：{routine.lastError}
+                                                            </Text>
+                                                        )}
+                                                    </View>
+                                                );
+                                            })}
+                                        </View>
+                                    </View>
+                                );
+                            })
+                        )}
+                    </View>
+                ) : (
+                    <>
+                        {draft && (
+                    <View
+                        testID="routine-editor-form"
+                        style={{
+                            borderRadius: 14,
+                            borderWidth: 1,
+                            borderColor: colors.brand,
+                            backgroundColor: theme.colors.surfaceHigh,
+                            padding: 14,
+                            gap: 10,
+                        }}
+                    >
+                        <Text style={{ fontSize: 12, color: theme.colors.textSecondary, ...Typography.default('semiBold') }}>
+                            {t('lmc.workspace.routinesTitleLabel')}
+                        </Text>
+                        <TextInput
+                            testID="routine-title-input"
+                            value={draft.title}
+                            onChangeText={(title) => setDraft({ ...draft, title })}
+                            placeholder={t('lmc.workspace.routinesTitleLabel')}
+                            placeholderTextColor={colors.tertiary}
+                            style={inputStyle}
+                        />
+
+                        <Text style={{ fontSize: 12, color: theme.colors.textSecondary, ...Typography.default('semiBold') }}>
+                            {t('lmc.workspace.routinesSessionLabel')}
+                        </Text>
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+                            {eligibleSessions.map((s) => {
+                                const selected = draft.sessionId === s.id;
+                                return (
+                                    <Pressable
+                                        key={s.id}
+                                        onPress={() => setDraft({ ...draft, sessionId: s.id })}
+                                        style={{
+                                            paddingHorizontal: 10,
+                                            paddingVertical: 6,
+                                            borderRadius: 999,
+                                            borderWidth: 1,
+                                            borderColor: selected ? colors.brand : colors.border,
+                                            backgroundColor: selected ? `${colors.brand}18` : theme.colors.surface,
+                                        }}
+                                    >
+                                        <StableTabLabel
+                                            label={getSessionName(s)}
+                                            active={selected}
+                                            color={selected ? colors.brand : theme.colors.text}
+                                            style={{ fontSize: 12, maxWidth: 180 }}
+                                        />
+                                    </Pressable>
+                                );
+                            })}
+                        </ScrollView>
+
+                        <Text style={{ fontSize: 12, color: theme.colors.textSecondary, ...Typography.default('semiBold') }}>
+                            {t('lmc.workspace.routinesScheduleLabel')}
+                        </Text>
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                            {(['interval', 'daily', 'weekdays', 'cron'] as const).map((kind) => {
+                                const active = draft.kind === kind;
+                                const label = kind === 'interval'
+                                    ? t('lmc.workspace.routinesKindInterval')
+                                    : kind === 'daily'
+                                        ? t('lmc.workspace.routinesKindDaily')
+                                        : kind === 'weekdays'
+                                            ? t('lmc.workspace.routinesKindWeekdays')
+                                            : 'Cron';
+                                return (
+                                    <Pressable
+                                        key={kind}
+                                        onPress={() => setDraft({ ...draft, kind })}
+                                        style={{
+                                            paddingHorizontal: 10,
+                                            paddingVertical: 6,
+                                            borderRadius: 8,
+                                            borderWidth: 1,
+                                            borderColor: active ? colors.brand : colors.border,
+                                            backgroundColor: active ? `${colors.brand}18` : theme.colors.surface,
+                                        }}
+                                    >
+                                        <Text style={{ fontSize: 12, color: active ? colors.brand : theme.colors.text, ...Typography.default('semiBold') }}>
+                                            {label}
+                                        </Text>
+                                    </Pressable>
+                                );
+                            })}
+                            {draft.kind === 'interval' ? (
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                    <TextInput
+                                        value={draft.intervalMinutes}
+                                        onChangeText={(v) => setDraft({ ...draft, intervalMinutes: v.replace(/[^\d]/g, '') })}
+                                        keyboardType="number-pad"
+                                        style={[inputStyle, { width: 72, textAlign: 'center', paddingVertical: 5 }]}
+                                    />
+                                    <Text style={{ fontSize: 12, color: theme.colors.textSecondary }}>min</Text>
+                                </View>
+                            ) : draft.kind === 'cron' ? (
+                                <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6, width: '100%', marginTop: 4 }}>
+                                    <TextInput
+                                        testID="routine-cron-input"
+                                        value={draft.cronExpression}
+                                        onChangeText={(cronExpression) => setDraft({ ...draft, cronExpression })}
+                                        placeholder="0 8 * * 1-5"
+                                        placeholderTextColor={colors.tertiary}
+                                        style={[inputStyle, { minWidth: 150, flex: 1, paddingVertical: 6, ...Typography.mono() }]}
+                                    />
+                                    <TextInput
+                                        testID="routine-timezone-input"
+                                        value={draft.timezone}
+                                        onChangeText={(timezone) => setDraft({ ...draft, timezone })}
+                                        placeholder="TZ (如 UTC / Asia/Shanghai)"
+                                        placeholderTextColor={colors.tertiary}
+                                        style={[inputStyle, { width: 170, paddingVertical: 6 }]}
+                                    />
+                                    <TextInput
+                                        testID="routine-max-runs-input"
+                                        value={draft.maxRuns}
+                                        onChangeText={(v) => setDraft({ ...draft, maxRuns: v.replace(/[^\d]/g, '') })}
+                                        placeholder="次数(1=一次)"
+                                        placeholderTextColor={colors.tertiary}
+                                        keyboardType="number-pad"
+                                        style={[inputStyle, { width: 108, textAlign: 'center', paddingVertical: 6 }]}
+                                    />
+                                </View>
+                            ) : (
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                    <TextInput
+                                        value={draft.hour}
+                                        onChangeText={(v) => setDraft({ ...draft, hour: v.replace(/[^\d]/g, '').slice(0, 2) })}
+                                        keyboardType="number-pad"
+                                        style={[inputStyle, { width: 52, textAlign: 'center', paddingVertical: 5 }]}
+                                    />
+                                    <Text style={{ fontSize: 13, color: theme.colors.text }}>:</Text>
+                                    <TextInput
+                                        value={draft.minute}
+                                        onChangeText={(v) => setDraft({ ...draft, minute: v.replace(/[^\d]/g, '').slice(0, 2) })}
+                                        keyboardType="number-pad"
+                                        style={[inputStyle, { width: 52, textAlign: 'center', paddingVertical: 5 }]}
+                                    />
+                                </View>
+                            )}
+                        </View>
+
+                        <Text style={{ fontSize: 12, color: theme.colors.textSecondary, ...Typography.default('semiBold') }}>
+                            {t('lmc.workspace.routinesPromptLabel')}
+                        </Text>
+                        <TextInput
+                            testID="routine-prompt-input"
+                            value={draft.prompt}
+                            onChangeText={(prompt) => setDraft({ ...draft, prompt })}
+                            placeholder={t('lmc.workspace.routinesPromptLabel')}
+                            placeholderTextColor={colors.tertiary}
+                            multiline
+                            style={[inputStyle, { minHeight: 74 }]}
+                        />
+
+                        <View style={{ flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: 10 }}>
+                            <Pressable
+                                onPress={() => setDraft(null)}
+                                style={({ pressed }) => ({
+                                    flexGrow: 0,
+                                    flexShrink: 0,
+                                    flexBasis: 'auto',
+                                    minHeight: 36,
+                                    minWidth: 68,
+                                    paddingHorizontal: 16,
+                                    paddingVertical: 8,
+                                    borderRadius: 10,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    backgroundColor: theme.dark ? '#D9383A' : '#DC2626',
+                                    opacity: pressed ? 0.84 : 1,
+                                })}
+                            >
+                                <Text numberOfLines={1} style={{ fontSize: 13.5, lineHeight: 18, color: '#FFFFFF', ...Typography.default('semiBold'), ...(Platform.OS === 'web' ? ({ whiteSpace: 'nowrap' } as any) : {}) }}>{t('common.cancel')}</Text>
+                            </Pressable>
+                            <Pressable
+                                testID="routine-save-button"
+                                disabled={!isDraftValid}
+                                onPress={saveDraft}
+                                style={({ pressed }) => ({
+                                    flexGrow: 0,
+                                    flexShrink: 0,
+                                    flexBasis: 'auto',
+                                    minHeight: 36,
+                                    minWidth: 68,
+                                    paddingHorizontal: 16,
+                                    paddingVertical: 8,
+                                    borderRadius: 10,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    backgroundColor: lmcColors(theme).brand,
+                                    opacity: !isDraftValid ? 0.45 : pressed ? 0.84 : 1,
+                                })}
+                            >
+                                <Text numberOfLines={1} style={{ fontSize: 13.5, lineHeight: 18, color: lmcColors(theme).onBrand, ...Typography.default('semiBold'), ...(Platform.OS === 'web' ? ({ whiteSpace: 'nowrap' } as any) : {}) }}>{t('common.save')}</Text>
+                            </Pressable>
+                        </View>
+                    </View>
+                )}
+
+                {routines.length === 0 && !draft && (
+                    <Text style={{ fontSize: 13.5, color: theme.colors.textSecondary, textAlign: 'center', paddingVertical: 18, ...Typography.default() }}>
+                        {t('lmc.workspace.routinesEmpty')}
+                    </Text>
+                )}
+
+                {routines.map((routine) => {
+                    const session = sessionMap.get(routine.sessionId);
+                    const sessionName = session ? getSessionName(session) : routine.sessionId;
+                    const lastRunText = routine.lastRunAt
+                        ? t('lmc.workspace.routinesLastRun', { time: new Date(routine.lastRunAt).toLocaleString() })
+                        : t('lmc.workspace.routinesNeverRun');
+                    const stageMeta = routine.lastStage === 'verified'
+                        ? { label: '已验收', bg: 'rgba(22, 163, 74, 0.14)', fg: '#16A34A' }
+                        : routine.lastStage === 'running'
+                            ? { label: '执行中', bg: 'rgba(37, 99, 235, 0.14)', fg: '#2563EB' }
+                            : routine.lastStage === 'waking'
+                                ? { label: '唤醒中', bg: 'rgba(37, 99, 235, 0.14)', fg: '#2563EB' }
+                                : routine.lastStage === 'dispatched'
+                                    ? { label: '已投递', bg: 'rgba(37, 99, 235, 0.14)', fg: '#2563EB' }
+                                    : routine.lastStage === 'retrying'
+                                        ? { label: `重试中${routine.lastAttempts ? ` (${routine.lastAttempts})` : ''}`, bg: 'rgba(217, 119, 6, 0.16)', fg: '#D97706' }
+                                        : routine.lastStage === 'error' || routine.lastStatus === 'error'
+                                            ? { label: '执行异常', bg: 'rgba(220, 38, 38, 0.14)', fg: theme.colors.status.error }
+                                            : null;
+                    return (
+                        <View
+                            key={routine.id}
+                            testID="routine-card"
+                            style={{
+                                borderRadius: 14,
+                                borderWidth: 1,
+                                borderColor: colors.border,
+                                backgroundColor: theme.colors.surfaceHigh,
+                                padding: 14,
+                                gap: 8,
+                                opacity: routine.enabled ? 1 : 0.68,
+                            }}
+                        >
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                <Ionicons name="time-outline" size={17} color={routine.enabled ? colors.brand : colors.tertiary} />
+                                <Text numberOfLines={1} style={{ flex: 1, fontSize: 14.5, color: theme.colors.text, ...Typography.default('semiBold') }}>
+                                    {routine.title}
+                                </Text>
+                                {stageMeta && (
+                                    <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: stageMeta.bg }}>
+                                        <Text style={{ fontSize: 10.5, color: stageMeta.fg, ...Typography.default('semiBold') }}>
+                                            {stageMeta.label}
+                                        </Text>
+                                    </View>
+                                )}
+                                <Pressable
+                                    onPress={() => toggleEnabled(routine.id)}
+                                    style={{
+                                        paddingHorizontal: 10,
+                                        paddingVertical: 3,
+                                        borderRadius: 999,
+                                        backgroundColor: routine.enabled ? 'rgba(22, 163, 74, 0.14)' : colors.subtle,
+                                    }}
+                                >
+                                    <Text style={{ fontSize: 11.5, color: routine.enabled ? '#16A34A' : theme.colors.textSecondary, ...Typography.default('semiBold') }}>
+                                        {routine.enabled ? 'ON' : 'OFF'}
+                                    </Text>
+                                </Pressable>
+                            </View>
+                            <Text style={{ fontSize: 12, color: theme.colors.textSecondary, ...Typography.default() }}>
+                                {sessionName} · {formatRoutineScheduleSummary(routine)} · {t('lmc.workspace.routinesNextRun', { time: formatNextRunLabel(routine, now) })}
+                            </Text>
+                            <Text numberOfLines={2} style={{ fontSize: 13, color: theme.colors.text, ...Typography.default() }}>
+                                {routine.prompt}
+                            </Text>
+                            {(routine.lastStatus === 'error' || routine.lastStage === 'retrying') && !!routine.lastError && (
+                                <Text numberOfLines={2} style={{ fontSize: 11.5, color: routine.lastStage === 'retrying' ? '#D97706' : theme.colors.status.error, ...Typography.default() }}>
+                                    {routine.lastStage === 'retrying' ? routine.lastError : `上次触发异常：${routine.lastError}`}
+                                </Text>
+                            )}
+                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginTop: 2 }}>
+                                <Text style={{ flex: 1, fontSize: 11.5, color: colors.tertiary, ...Typography.default() }}>{lastRunText}</Text>
+                                <Pressable
+                                    testID="routine-run-now"
+                                    onPress={() => runNow(routine)}
+                                    style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, backgroundColor: colors.brand }}
+                                >
+                                    <Text style={{ fontSize: 12, color: colors.onBrand, ...Typography.default('semiBold') }}>
+                                        {t('lmc.workspace.routinesRunNow')}
+                                    </Text>
+                                </Pressable>
+                                <Pressable
+                                    testID="routine-sync-agent"
+                                    onPress={() => pushToAgent(routine)}
+                                    style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: theme.colors.surface }}
+                                >
+                                    <Text style={{ fontSize: 12, color: theme.colors.text, ...Typography.default('semiBold') }}>
+                                        {t('lmc.workspace.routinesSyncToAgent')}
+                                    </Text>
+                                </Pressable>
+                                <Pressable onPress={() => openEdit(routine)} style={{ width: 28, height: 28, borderRadius: 8, alignItems: 'center', justifyContent: 'center' }}>
+                                    <Ionicons name="pencil-outline" size={15} color={theme.colors.textSecondary} />
+                                </Pressable>
+                                <Pressable onPress={() => deleteRoutine(routine.id)} style={{ width: 28, height: 28, borderRadius: 8, alignItems: 'center', justifyContent: 'center' }}>
+                                    <Ionicons name="trash-outline" size={15} color={theme.colors.status.error} />
+                                </Pressable>
+                            </View>
+                        </View>
+                    );
+                })}
+
+                {windowsTasks.length > 0 && (
+                    <View style={{ gap: 8, marginTop: 6 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                            <Text style={{ fontSize: 12.5, color: theme.colors.textSecondary, ...Typography.default('semiBold') }}>
+                                外部本机定时任务 ({windowsTasks.length})
+                            </Text>
+                            <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: 'rgba(14, 165, 233, 0.16)', borderWidth: 1, borderColor: 'rgba(14, 165, 233, 0.45)' }}>
+                                <Text style={{ fontSize: 11, color: '#0284C7', ...Typography.default('semiBold') }}>
+                                    🖥️ 来自 Windows 系统自带「任务计划程序」
+                                </Text>
+                            </View>
+                        </View>
+                        {windowsTasks.map((wt) => (
+                            <View
+                                key={wt.id}
+                                style={{
+                                    borderRadius: 12,
+                                    borderWidth: 1.5,
+                                    borderColor: 'rgba(14, 165, 233, 0.4)',
+                                    backgroundColor: theme.colors.surface,
+                                    padding: 12,
+                                    gap: 5,
+                                }}
+                            >
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                    <Ionicons name="desktop-outline" size={15} color="#0284C7" />
+                                    <Text numberOfLines={1} style={{ flex: 1, fontSize: 13.5, color: theme.colors.text, ...Typography.default('semiBold') }}>
+                                        {wt.title}
+                                    </Text>
+                                    <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: 'rgba(14, 165, 233, 0.14)' }}>
+                                        <Text style={{ fontSize: 11, color: '#0284C7', ...Typography.default('semiBold') }}>
+                                            Windows 任务计划程序
+                                        </Text>
+                                    </View>
+                                    <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: 'rgba(22, 163, 74, 0.14)' }}>
+                                        <Text style={{ fontSize: 11, color: '#16A34A', ...Typography.default('semiBold') }}>
+                                            {wt.state === 'Ready' ? '就绪' : wt.state}
+                                        </Text>
+                                    </View>
+                                </View>
+                                <Text style={{ fontSize: 12, color: theme.colors.textSecondary, ...Typography.default() }}>
+                                    任务名：{wt.id} · {wt.schedule}{wt.costNote ? ` · ${wt.costNote}` : ''}
+                                </Text>
+                                {(wt.lastRunAt || wt.nextRunAt) && (
+                                    <Text style={{ fontSize: 11.5, color: colors.tertiary, ...Typography.default() }}>
+                                        {wt.lastRunAt ? `上次运行：${wt.lastRunAt.replace('T', ' ').slice(0, 19)}` : ''}
+                                        {wt.lastRunAt && wt.nextRunAt ? '  ·  ' : ''}
+                                        {wt.nextRunAt ? `下次运行：${wt.nextRunAt.replace('T', ' ').slice(0, 19)}` : ''}
+                                    </Text>
+                                )}
+                                {!!wt.summary && (
+                                    <Text numberOfLines={2} style={{ fontSize: 12.5, color: theme.colors.text, ...Typography.default() }}>
+                                        {wt.summary}
+                                    </Text>
+                                )}
+                            </View>
+                        ))}
+                    </View>
+                )}
+
+                {detected.length > 0 && (
+                    <View style={{ gap: 8, marginTop: 6 }}>
+                        <Text style={{ fontSize: 12.5, color: theme.colors.textSecondary, ...Typography.default('semiBold') }}>
+                            {t('lmc.workspace.routinesActiveInSessions')} ({detected.length} · 仅当前进程内存)
+                        </Text>
+                        {detected.map((item) => (
+                            <Pressable
+                                key={item.id}
+                                onPress={() => {
+                                    onClose?.();
+                                    navigateToSession(item.sessionId);
+                                }}
+                                style={{
+                                    borderRadius: 12,
+                                    borderWidth: 1,
+                                    borderColor: colors.border,
+                                    backgroundColor: theme.colors.surface,
+                                    padding: 12,
+                                    gap: 4,
+                                }}
+                            >
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                                    <Ionicons name="pulse-outline" size={15} color={colors.brand} />
+                                    <Text numberOfLines={1} style={{ flex: 1, fontSize: 13.5, color: theme.colors.text, ...Typography.default('semiBold') }}>
+                                        {item.sessionTitle}
+                                    </Text>
+                                    <Text style={{ ...Typography.mono(), fontSize: 11.5, color: colors.brand }}>{item.expression}</Text>
+                                </View>
+                                {!!item.prompt && (
+                                    <Text numberOfLines={2} style={{ fontSize: 12.5, color: theme.colors.textSecondary, ...Typography.default() }}>
+                                        {item.prompt}
+                                    </Text>
+                                )}
+                            </Pressable>
+                        ))}
+                    </View>
+                )}
+                    </>
+                )}
+            </ScrollView>
+                </>
+            )}
+        </UtilityDialog>
+    );
+});
+
+export function openScheduledRoutines() {
+    Modal.show({
+        component: ScheduledRoutinesDialog,
+        props: {},
+        blurBackdrop: true,
+    });
+}
+
+/** The missions tab itself, for buttons: takes no argument, so a press event is never read as a mission id. */
+export function openMissionsHub() {
+    openMissionsDashboard();
+}
+
+/** Opens straight on the missions tab, with one mission brought to the top. */
+export function openMissionsDashboard(focusMissionId?: string) {
+    Modal.show({
+        component: ScheduledRoutinesDialog,
+        props: { initialTab: 'missions', focusMissionId },
+        blurBackdrop: true,
+    });
+}

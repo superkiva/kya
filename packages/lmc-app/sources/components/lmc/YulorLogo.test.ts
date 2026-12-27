@@ -1,0 +1,404 @@
+import React from 'react';
+// @ts-expect-error local renderer has no declarations
+import { act, create } from 'react-test-renderer';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const mockThemeRef = vi.hoisted(() => ({
+    current: {
+        dark: false,
+        personalization: { accent: 'blue' } as { accent?: string } | undefined,
+        colors: {
+            text: '#111827',
+            textSecondary: '#6B7280',
+            textLink: '#0060F0',
+            divider: '#E5E7EB',
+            surface: '#FFFFFF',
+            surfaceHigh: '#F3F4F6',
+            surfaceHighest: '#E5E7EB',
+        },
+    },
+}));
+
+const mockLanguageRef = vi.hoisted(() => ({ current: 'en' }));
+
+vi.mock('react-native', () => ({
+    Platform: { OS: 'web', select: (map: Record<string, unknown>) => map.web ?? map.default },
+    View: 'View',
+    Text: 'Text',
+    Pressable: 'Pressable',
+}));
+vi.mock('@/components/InteractionPressable', () => ({
+    InteractionPressable: 'Pressable',
+}));
+vi.mock('@/components/StyledText', () => ({
+    Text: 'Text',
+}));
+vi.mock('@/constants/Typography', () => ({
+    Typography: { default: () => ({}) },
+}));
+vi.mock('react-native-unistyles', () => ({
+    useUnistyles: () => ({ theme: mockThemeRef.current }),
+}));
+vi.mock('@/text', () => ({
+    getCurrentLanguage: () => mockLanguageRef.current,
+    isChineseLanguage: () => mockLanguageRef.current.startsWith('zh'),
+}));
+
+import { brandLogoPalettes, type Personalization } from '@/sync/personalization';
+import { YulorLogo, buildYulorLogoSvgString, resolveBrandLogoPalette } from './YulorLogo';
+import { YulorLogoEasterEgg, nextLogoEasterEggCount } from './YulorLogoEasterEgg';
+import { resetFavicon, setFaviconAccent, updateFaviconWithNotification } from '@/utils/web/faviconGenerator';
+import { CHRISTMAS_SKIN_PALETTE, CHRISTMAS_SPARK_OFFSETS, HOLIDAY_SKIN_PALETTES, SEASONAL_SKINS } from '@/utils/lmc/seasonalSkin';
+import { EXTENDED_HOLIDAY_SKINS } from './holidaySkinArt';
+
+describe('YulorLogo dynamic Personalization accent', () => {
+    afterEach(() => {
+        mockThemeRef.current = {
+            dark: false,
+            personalization: { accent: 'blue' },
+            colors: {
+                text: '#111827',
+                textSecondary: '#6B7280',
+                textLink: '#0060F0',
+                divider: '#E5E7EB',
+                surface: '#FFFFFF',
+                surfaceHigh: '#F3F4F6',
+                surfaceHighest: '#E5E7EB',
+            },
+        };
+        delete (globalThis as { document?: unknown }).document;
+    });
+
+    it('maps every personalization accent to a distinct gradient palette and falls back safely to blue', () => {
+        const accents: Personalization['accent'][] = ['blue', 'green', 'purple', 'rose', 'amber'];
+        const seenStarts = new Set<string>();
+        for (const accent of accents) {
+            const p = resolveBrandLogoPalette(accent);
+            expect(p.accent).toBe(accent);
+            expect(p.start).toBe(brandLogoPalettes[accent].start);
+            expect(p.end).toBe(brandLogoPalettes[accent].end);
+            expect(p.dot).toBe(brandLogoPalettes[accent].dot);
+            seenStarts.add(p.start);
+        }
+        expect(seenStarts.size).toBe(accents.length);
+        expect(resolveBrandLogoPalette('unknown').accent).toBe('blue');
+        expect(resolveBrandLogoPalette(undefined).accent).toBe('blue');
+    });
+
+    it('automatically inherits theme.personalization.accent and supports explicit override & missing personalization fallback', () => {
+        mockThemeRef.current = { ...mockThemeRef.current, dark: false, personalization: { accent: 'purple' } };
+        let tree: any;
+        act(() => {
+            tree = create(React.createElement(YulorLogo, { size: 42, borderRadius: 11, accessibilityLabel: 'Yulor' }));
+        });
+        const svg = tree.root.findByType('svg');
+        expect(svg.props['data-yulor-logo']).toBe('purple');
+        expect(svg.props.width).toBe(42);
+        expect(svg.props.role).toBe('img');
+        expect(svg.props['aria-label']).toBe('Yulor');
+        const stops = tree.root.findAllByType('stop');
+        expect(stops[0].props.stopColor).toBe(brandLogoPalettes.purple.start);
+        expect(stops[1].props.stopColor).toBe(brandLogoPalettes.purple.end);
+        const dot = tree.root.findByType('circle');
+        expect(dot.props.fill).toBe(brandLogoPalettes.purple.dot);
+        tree.unmount();
+
+        // Explicit accent prop overrides theme accent; missing personalization safely falls back to blue.
+        mockThemeRef.current = {
+            ...mockThemeRef.current,
+            dark: true,
+            personalization: undefined,
+        };
+        act(() => {
+            tree = create(React.createElement(React.Fragment, null,
+                React.createElement(YulorLogo, { size: 26, borderRadius: 8 }),
+                React.createElement(YulorLogo, { size: 26, borderRadius: 8, accent: 'rose' }),
+            ));
+        });
+        const svgs = tree.root.findAllByType('svg');
+        expect(svgs).toHaveLength(2);
+        expect(svgs[0].props['data-yulor-logo']).toBe('blue');
+        expect(svgs[1].props['data-yulor-logo']).toBe('rose');
+        const grads = tree.root.findAllByType('linearGradient');
+        expect(grads[0].props.id).not.toBe(grads[1].props.id);
+        tree.unmount();
+    });
+
+    it('syncs Web favicon SVG with active personalization accent and preserves it across notification badges', () => {
+        const link = { rel: 'icon', type: 'image/x-icon', href: '/yulor-favicon.ico' };
+        (globalThis as unknown as { document: unknown }).document = {
+            querySelector: (sel: string) => (sel === 'link[rel="icon"]' ? link : null),
+            createElement: () => link,
+            head: { appendChild: vi.fn() },
+        };
+
+        setFaviconAccent('green');
+        expect(link.type).toBe('image/svg+xml');
+        expect(decodeURIComponent(link.href)).toContain(brandLogoPalettes.green.start);
+        expect(decodeURIComponent(link.href)).not.toContain('#FF3B30');
+
+        updateFaviconWithNotification();
+        expect(link.type).toBe('image/svg+xml');
+        expect(decodeURIComponent(link.href)).toContain(brandLogoPalettes.green.start);
+        expect(decodeURIComponent(link.href)).toContain('#FF3B30');
+
+        resetFavicon();
+        expect(link.type).toBe('image/svg+xml');
+        expect(decodeURIComponent(link.href)).toContain(brandLogoPalettes.green.start);
+        expect(decodeURIComponent(link.href)).not.toContain('#FF3B30');
+
+        setFaviconAccent('blue');
+        expect(link.type).toBe('image/x-icon');
+        expect(link.href.startsWith('/yulor-favicon.ico?t=')).toBe(true);
+
+        // Even when blue is already active, a stale legacy /favicon.ico link must be upgraded to /yulor-favicon.ico.
+        link.href = '/favicon.ico?v=legacy1';
+        setFaviconAccent('blue');
+        expect(link.type).toBe('image/x-icon');
+        expect(link.href.startsWith('/yulor-favicon.ico?t=')).toBe(true);
+
+        expect(buildYulorLogoSvgString('amber', { activeBadge: true })).toContain(brandLogoPalettes.amber.start);
+    });
+});
+
+describe('YulorLogoEasterEgg hidden click micro-interaction', () => {
+    it('increments continuously across multiples of 10 and resets after idle window', () => {
+        let count = 0;
+        for (let i = 1; i <= 20; i += 1) {
+            count = nextLogoEasterEggCount(count, 200);
+            expect(count).toBe(i);
+        }
+        expect(nextLogoEasterEggCount(10, 200)).toBe(11);
+        expect(nextLogoEasterEggCount(6, 5000)).toBe(1);
+    });
+
+    it('renders hidden by default, shows 👍 +1 on first click, and bursts plain white-pill Thanks! on every 10th click', () => {
+        vi.useFakeTimers();
+        try {
+            let tree: any;
+            act(() => {
+                tree = create(React.createElement(YulorLogoEasterEgg, { size: 26, borderRadius: 8, seasonalSkin: null }));
+            });
+
+            const btn = tree.root.findByProps({ testID: 'yulor-logo-easter-egg' });
+            expect(btn.props.interaction).toBe('none');
+            expect(tree.root.findAllByProps({ testID: 'yulor-logo-easter-burst-1' })).toHaveLength(0);
+
+            act(() => {
+                btn.props.onPress();
+            });
+            const burst1 = tree.root.findByProps({ testID: 'yulor-logo-easter-burst-1' });
+            expect(burst1.findByType('Text').props.children).toBe('👍 +1');
+            expect(burst1.props.style.backgroundColor).toBe('#FFFFFF');
+
+            for (let i = 2; i <= 10; i += 1) {
+                act(() => {
+                    vi.advanceTimersByTime(150);
+                    btn.props.onPress();
+                });
+            }
+            const thanks = tree.root.findByProps({ testID: 'yulor-logo-easter-thanks' });
+            expect(thanks.findByType('Text').props.children).toBe('Thanks!');
+            expect(thanks.props.style.backgroundColor).toBe('#FFFFFF');
+
+            act(() => {
+                vi.advanceTimersByTime(2500);
+            });
+            expect(tree.root.findAllByProps({ testID: 'yulor-logo-easter-thanks' })).toHaveLength(0);
+            tree.unmount();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
+
+const allIds = (tree: any): string[] => tree.root
+    .findAll((node: any) => typeof node.type === 'string' && typeof node.props.id === 'string')
+    .map((node: any) => node.props.id);
+
+const clickTimes = (tree: any, n: number) => {
+    const btn = tree.root.findByProps({ testID: 'yulor-logo-easter-egg' });
+    for (let i = 0; i < n; i += 1) {
+        act(() => {
+            vi.advanceTimersByTime(150);
+            btn.props.onPress();
+        });
+    }
+};
+
+describe('Christmas auto-skin on the top-left logo', () => {
+    it('keeps the plain mark by default and draws the Santa hat in an overflowing overlay without changing the size × size box', () => {
+        let tree: any;
+        act(() => {
+            tree = create(React.createElement(React.Fragment, null,
+                React.createElement(YulorLogo, { size: 26, borderRadius: 8 }),
+                React.createElement(YulorLogo, { size: 26, borderRadius: 8, seasonalSkin: 'christmas' }),
+                React.createElement(YulorLogo, { size: 24, borderRadius: 7, seasonalSkin: 'christmas' }),
+            ));
+        });
+        const frames = tree.root.findAll((n: any) => n.type === 'span' && n.props['data-yulor-logo-frame'] === 'christmas');
+        expect(frames).toHaveLength(2);
+        expect(frames[0].props.style).toMatchObject({ position: 'relative', width: 26, height: 26, overflow: 'visible' });
+        expect(frames[1].props.style).toMatchObject({ width: 24, height: 24 });
+
+        const overlay = frames[0].findByProps({ 'data-yulor-seasonal-skin': 'christmas' });
+        expect(overlay.props.viewBox).toBe('-32 -32 128 128');
+        expect(overlay.props.width).toBe(52);
+        expect(overlay.props.style).toMatchObject({ position: 'absolute', left: -13, top: -13, pointerEvents: 'none' });
+        expect(overlay.findAll((n: any) => n.props.className === 'yulor-xmas-pom')).toHaveLength(1);
+        expect(overlay.findAll((n: any) => n.props['data-yulor-xmas-hat'] === 'A')).toHaveLength(1);
+        // Snow-white brim carries a warm-gold hairline; the contact shadow is clipped to the squircle.
+        expect(overlay.findAll((n: any) => n.type === 'rect' && n.props.stroke === CHRISTMAS_SKIN_PALETTE.light.goldHairline)).toHaveLength(1);
+        const clip = overlay.findByType('clipPath');
+        expect(clip.findByType('rect').props.rx).toBeCloseTo((8 / 26) * 64, 1);
+
+        // Every gradient / clip / filter id is unique across all rendered logos.
+        const ids = allIds(tree);
+        expect(ids.length).toBeGreaterThan(10);
+        expect(new Set(ids).size).toBe(ids.length);
+        tree.unmount();
+    });
+
+    it('mounts the hat inside the boop wrapper so hat, pom-pom and logo wobble together', () => {
+        vi.useFakeTimers();
+        try {
+            let tree: any;
+            act(() => {
+                tree = create(React.createElement(YulorLogoEasterEgg, { size: 26, borderRadius: 8, seasonalSkin: 'christmas' }));
+            });
+            const logos = tree.root.findAll((n: any) => typeof n.type !== 'string' && n.props.borderRadius === 8 && 'seasonalSkin' in n.props && n.props.testID === undefined);
+            expect(logos.length).toBeGreaterThan(0);
+            expect(logos.every((n: any) => n.props.seasonalSkin === 'christmas')).toBe(true);
+            act(() => {
+                tree.root.findByProps({ testID: 'yulor-logo-easter-egg' }).props.onPress();
+            });
+            const boop = tree.root.find((n: any) => n.props.dataSet?.yulorLogoBoop === 'a');
+            expect(boop.findAll((n: any) => n.props['data-yulor-seasonal-skin'] === 'christmas')).toHaveLength(1);
+            expect(boop.findAll((n: any) => n.props.className === 'yulor-xmas-pom')).toHaveLength(1);
+            tree.unmount();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('turns the 10th click into "Merry Xmas!" with a gold star and 9 festive sparkles, and keeps Thanks! otherwise', () => {
+        vi.useFakeTimers();
+        try {
+            let tree: any;
+            act(() => {
+                tree = create(React.createElement(YulorLogoEasterEgg, { size: 26, borderRadius: 8, seasonalSkin: 'christmas' }));
+            });
+            clickTimes(tree, 10);
+            const pill = tree.root.findByProps({ testID: 'yulor-logo-easter-thanks' });
+            const text = pill.findByType('Text');
+            expect(text.props.children).toBe('Merry Xmas!');
+            expect(Number.isInteger(text.props.style.fontSize)).toBe(true);
+            expect(text.props.style.color).toBe(CHRISTMAS_SKIN_PALETTE.light.pillText);
+            expect(pill.props.style.backgroundColor).toBe('#FFFFFF');
+            expect(pill.props.style.borderColor).toBe(CHRISTMAS_SKIN_PALETTE.light.pillBorder);
+            expect(pill.findAll((n: any) => n.props['data-yulor-xmas-star'] === 'true')).toHaveLength(1);
+            const sparks = tree.root.findAll((n: any) => n.props.dataSet?.yulorEggSpark === 'true');
+            expect(sparks).toHaveLength(CHRISTMAS_SPARK_OFFSETS.length);
+            expect(sparks[0].props.style.backgroundColor).toBe(CHRISTMAS_SKIN_PALETTE.light.sparkCrimson);
+            expect(sparks[1].props.style.backgroundColor).toBe(CHRISTMAS_SKIN_PALETTE.light.sparkGold);
+            expect(sparks[2].props.style.backgroundColor).toBe(CHRISTMAS_SKIN_PALETTE.light.sparkFrost);
+            tree.unmount();
+
+            act(() => {
+                tree = create(React.createElement(YulorLogoEasterEgg, { size: 26, borderRadius: 8, seasonalSkin: null }));
+            });
+            vi.advanceTimersByTime(5000);
+            clickTimes(tree, 10);
+            expect(tree.root.findByProps({ testID: 'yulor-logo-easter-thanks' }).findByType('Text').props.children).toBe('Thanks!');
+            expect(tree.root.findAll((n: any) => n.props.dataSet?.yulorEggSpark === 'true')).toHaveLength(5);
+            expect(tree.root.findAll((n: any) => n.props['data-yulor-seasonal-skin'] === 'christmas')).toHaveLength(0);
+            tree.unmount();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('follows the local calendar by default: hat and Merry Xmas! on Dec 25, plain logo and Thanks! on Dec 27', () => {
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(new Date(2026, 11, 25, 10, 0, 0));
+            let tree: any;
+            act(() => {
+                tree = create(React.createElement(YulorLogoEasterEgg, { size: 26, borderRadius: 8 }));
+            });
+            expect(tree.root.findAll((n: any) => n.props['data-yulor-seasonal-skin'] === 'christmas')).toHaveLength(1);
+            clickTimes(tree, 10);
+            expect(tree.root.findByProps({ testID: 'yulor-logo-easter-thanks' }).findByType('Text').props.children).toBe('Merry Xmas!');
+            act(() => {
+                tree.unmount();
+            });
+
+            vi.setSystemTime(new Date(2026, 11, 27, 10, 0, 0));
+            act(() => {
+                tree = create(React.createElement(YulorLogoEasterEgg, { size: 26, borderRadius: 8 }));
+            });
+            expect(tree.root.findAll((n: any) => n.props['data-yulor-seasonal-skin'] === 'christmas')).toHaveLength(0);
+            clickTimes(tree, 10);
+            expect(tree.root.findByProps({ testID: 'yulor-logo-easter-thanks' }).findByType('Text').props.children).toBe('Thanks!');
+            act(() => {
+                tree.unmount();
+            });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
+
+describe('full-year holiday toppers on the logo', () => {
+    afterEach(() => {
+        mockThemeRef.current = { ...mockThemeRef.current, dark: false };
+    });
+
+    it('draws every one of the 12 skins at once without a duplicate id or a changed layout box', () => {
+        let tree: any;
+        act(() => {
+            tree = create(React.createElement(React.Fragment, null, ...SEASONAL_SKINS.map((skin) =>
+                React.createElement(YulorLogo, { key: skin, size: 26, borderRadius: 8, seasonalSkin: skin }))));
+        });
+        for (const skin of SEASONAL_SKINS) {
+            const frame = tree.root.find((n: any) => n.type === 'span' && n.props['data-yulor-logo-frame'] === skin);
+            expect(frame.props.style).toMatchObject({ position: 'relative', width: 26, height: 26, overflow: 'visible' });
+            const overlay = frame.findByProps({ 'data-yulor-seasonal-skin': skin });
+            expect(overlay.props.viewBox).toBe('-32 -32 128 128');
+            expect(overlay.props.width).toBe(52);
+            expect(overlay.props.style).toMatchObject({ position: 'absolute', left: -13, top: -13, pointerEvents: 'none' });
+        }
+        const ids = allIds(tree);
+        expect(new Set(ids).size).toBe(ids.length);
+        // Every url(#…) points at an id that exists.
+        const known = new Set(ids);
+        for (const node of tree.root.findAll((n: any) => typeof n.type === 'string')) {
+            for (const key of ['fill', 'filter', 'clipPath']) {
+                const ref = /^url\(#(.+)\)$/.exec(String(node.props[key] ?? ''))?.[1];
+                if (ref) expect(known.has(ref)).toBe(true);
+            }
+        }
+        tree.unmount();
+    });
+
+    it.each(EXTENDED_HOLIDAY_SKINS)('%s: layered art, clipped contact shadow, drop shadow and motion in both themes', (skin) => {
+        for (const dark of [false, true]) {
+            mockThemeRef.current = { ...mockThemeRef.current, dark };
+            let tree: any;
+            act(() => {
+                tree = create(React.createElement(YulorLogo, { size: 26, borderRadius: 8, seasonalSkin: skin }));
+            });
+            const palette = HOLIDAY_SKIN_PALETTES[skin][dark ? 'dark' : 'light'];
+            const topper = tree.root.findByProps({ 'data-yulor-hol-topper': skin });
+            expect(topper.findAll((n: any) => typeof n.type === 'string' && ['path', 'circle', 'ellipse', 'rect'].includes(n.type)).length).toBeGreaterThanOrEqual(15);
+            expect(topper.findByType('clipPath').findByType('rect').props.rx).toBeCloseTo((8 / 26) * 64, 1);
+            const shadow = topper.find((n: any) => n.type === 'ellipse' && /-blur\)$/.test(String(n.props.filter)));
+            expect(shadow.parent.props.clipPath).toMatch(/-clip\)$/);
+            expect(topper.findByType('feDropShadow').props.floodColor).toBe(palette.dropShadow);
+            expect(topper.findAll((n: any) => n.props.stroke === palette.highlight).length).toBeGreaterThan(0);
+            expect(topper.findAll((n: any) => n.props.className === 'yulor-hol-sway')).toHaveLength(1);
+            expect(topper.findAll((n: any) => String(n.props.className ?? '').startsWith('yulor-hol-twinkle')).length).toBeGreaterThan(0);
+            tree.unmount();
+        }
+    });
+});
