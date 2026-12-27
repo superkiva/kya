@@ -1,0 +1,697 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { clusterStore, clusterStorePath, DEFAULT_CLUSTER_SETTINGS } from './clusterStore';
+import {
+    createClusterBreakerRegistry,
+    dynamicMemoryFloorBytes,
+    hardwareScoreOf,
+    resetUrgencyScoreOf,
+    sanitizeHardwareHeadroom,
+    selectClusterHost,
+    shouldRebalanceClusterSession,
+    summarizeHardwareHeadroom,
+    type ClusterCandidate,
+} from './clusterScheduler';
+import {
+    advanceClusterLease,
+    cleanupStaleClusterVaults,
+    pullClusterSyncChunks,
+    pushClusterSyncChunk,
+    readVaultMeta,
+    type ClusterSyncPushBody,
+} from './clusterSessionSync';
+import { memberPolicyStore, normalizeClusterAccess, resolveEffectiveMemberPolicy, MemberGovernancePolicyPatchSchema } from './memberPolicies';
+import { hasCustomOnboardingPolicy, normalizeOnboardingPreset } from './onboarding';
+import { allowsRuntimeHttp } from './runtimeScope';
+import { parseClusterEgress, parseClusterPools } from './clusterRuntime';
+
+let dataDir = '';
+const prevDataDir = process.env.DATA_DIR;
+beforeEach(() => {
+    dataDir = mkdtempSync(join(tmpdir(), 'lmc-cluster-'));
+    process.env.DATA_DIR = dataDir;
+});
+afterEach(() => {
+    rmSync(dataDir, { recursive: true, force: true });
+    if (prevDataDir === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = prevDataDir;
+});
+
+describe('clusterStore', () => {
+    it('defaults every machine to pinned and persists cluster mode atomically with 0600', () => {
+        expect(clusterStore.getMachineMode('m1')).toBe('pinned');
+        clusterStore.setMachineMode('m1', 'cluster', 'admin1');
+        expect(clusterStore.getMachineMode('m1')).toBe('cluster');
+        expect(clusterStore.listClusterMachineIds()).toEqual(['m1']);
+        if (process.platform !== 'win32') expect(statSync(clusterStorePath()).mode & 0o777).toBe(0o600);
+        clusterStore.setMachineMode('m1', 'pinned', 'admin1');
+        expect(clusterStore.getMachineMode('m1')).toBe('pinned');
+        expect(clusterStore.getSettings()).toEqual(DEFAULT_CLUSTER_SETTINGS);
+    });
+
+    it('refuses to overwrite a corrupt store (500 cluster_store_corrupt) and reads fail-safe as pinned', () => {
+        writeFileSync(clusterStorePath(), '{not json', 'utf8');
+        expect(clusterStore.getMachineMode('m1')).toBe('pinned');
+        expect(() => clusterStore.setMachineMode('m1', 'cluster', 'a')).toThrowError(expect.objectContaining({ status: 500, code: 'cluster_store_corrupt' }));
+        expect(() => clusterStore.updateSettings({ lowQuotaFloorPct: 10 })).toThrowError(expect.objectContaining({ code: 'cluster_store_corrupt' }));
+        expect(readFileSync(clusterStorePath(), 'utf8')).toBe('{not json');
+    });
+
+    it('rejects schema-invalid stores and invalid inputs', () => {
+        writeFileSync(clusterStorePath(), JSON.stringify({ machines: { m1: { mode: 'bogus', updatedAt: 'x' } } }));
+        expect(clusterStore.getMachineMode('m1')).toBe('pinned');
+        expect(() => clusterStore.setMachineMode('m2', 'cluster', 'a')).toThrowError(expect.objectContaining({ code: 'cluster_store_corrupt' }));
+        rmSync(clusterStorePath());
+        expect(() => clusterStore.setMachineMode('../x', 'cluster', 'a')).toThrowError(expect.objectContaining({ status: 400 }));
+        expect(() => clusterStore.updateSettings({ lowQuotaFloorPct: 101 } as never)).toThrow();
+        expect(clusterStore.updateSettings({ rebalanceScoreDelta: 25 }).rebalanceScoreDelta).toBe(25);
+    });
+});
+
+describe('3D circuit breaker', () => {
+    it('caps a single session reporter, ignores repeats, and escalates after a second account', () => {
+        let now = 10_000;
+        const reg = createClusterBreakerRegistry(() => now);
+        const signal = { kind: 'region_restricted' as const, machineId: 'm1', engine: 'claude' as const };
+        const first = reg.record(signal, { kind: 'session', accountId: 'acct-a' });
+        expect(first?.until).toBeLessThanOrEqual(now + 30_000);
+        now += 5_000;
+        expect(reg.record(signal, { kind: 'session', accountId: 'acct-a' })?.until).toBe(first?.until);
+        const escalated = reg.record(signal, { kind: 'session', accountId: 'acct-b' });
+        expect(escalated?.until).toBeGreaterThan(now + 30_000);
+        const device = reg.record({ kind: 'cli_unavailable', machineId: 'm2', engine: 'claude' }, { kind: 'device' });
+        expect(device?.until).toBeGreaterThan(now + 30_000);
+    });
+    it('isolates machine, engine and pool scopes with cooldowns and recovery', () => {
+        let now = 1_000_000;
+        const reg = createClusterBreakerRegistry(() => now);
+        reg.record({ kind: 'quota_exhausted', machineId: 'm1', engine: 'claude', poolId: 'poolA' });
+        expect(reg.isTripped('pool:claude:poolA')).toBe(true);
+        expect(reg.isTripped('machine:m1')).toBe(false);
+        expect(reg.isTripped('engine:m1:claude')).toBe(false);
+        expect(reg.isTripped('engine:m1:codex')).toBe(false);
+        reg.record({ kind: 'cli_unavailable', machineId: 'm1', engine: 'agy' });
+        expect(reg.isTripped('engine:m1:agy')).toBe(true);
+        expect(reg.isTripped('engine:m1:codex')).toBe(false);
+        reg.record({ kind: 'host_unreachable', machineId: 'm2' });
+        expect(reg.isTripped('machine:m2')).toBe(true);
+        // missing pool id cannot trip a pool breaker
+        expect(reg.record({ kind: 'auth_failed', machineId: 'm1', engine: 'codex' })).toBeNull();
+        reg.record({ kind: 'recovered', machineId: 'm1', engine: 'agy', scope: 'engine' });
+        expect(reg.isTripped('engine:m1:agy')).toBe(false);
+        now += 61_000;
+        expect(reg.isTripped('machine:m2')).toBe(false);
+        expect(reg.isTripped('pool:claude:poolA')).toBe(true);
+        now += 600_000;
+        expect(reg.list()).toEqual([]);
+        reg.record({ kind: 'rate_limited', machineId: 'm1', engine: 'claude', poolId: 'p' });
+        expect(reg.reset()).toBe(1);
+    });
+});
+
+const settings = { ...DEFAULT_CLUSTER_SETTINGS };
+function cand(id: string, over: Partial<ClusterCandidate> = {}): ClusterCandidate {
+    return {
+        machineId: id,
+        mode: 'cluster',
+        active: true,
+        cliAvailability: { claude: true, codex: true, agy: true },
+        quota: { sevenDayRemainingPct: 60, fiveHourRemainingPct: 60 },
+        memory: { totalBytes: 16e9, availableBytes: 8e9 },
+        ...over,
+    };
+}
+
+describe('selectClusterHost', () => {
+    it('applies hard filters and prefers quota headroom deterministically', () => {
+        const res = selectClusterHost({
+            engine: 'claude',
+            candidates: [
+                cand('a', { quota: { sevenDayRemainingPct: 20, fiveHourRemainingPct: 20 } }),
+                cand('b', { quota: { sevenDayRemainingPct: 90, fiveHourRemainingPct: 80 } }),
+                cand('c', { active: false }),
+                cand('d', { cliAvailability: { claude: false } }),
+                cand('e', { mode: 'pinned' }),
+                cand('f', { maxMachineTotal: 2, activeMachineTotal: 2 }),
+                cand('g', { poolId: 'p1' }),
+            ],
+            activeBreakers: new Set(['pool:claude:p1']),
+            settings,
+        });
+        expect(res.best?.machineId).toBe('b');
+        expect(res.excluded).toMatchObject({ c: 'offline', d: 'cli_missing', e: 'not_cluster', f: 'machine_full', g: 'pool_breaker' });
+        const again = selectClusterHost({ engine: 'claude', candidates: [cand('z'), cand('y')], activeBreakers: new Set(), settings });
+        expect(again.ranked.map((r) => r.machineId)).toEqual(['y', 'z']);
+    });
+
+    it('enforces memory floor and model compatibility only when an alternative exists', () => {
+        const low = cand('low', { memory: { totalBytes: 16e9, availableBytes: 100 * 1024 * 1024 }, quota: { sevenDayRemainingPct: 100 } });
+        expect(selectClusterHost({ engine: 'codex', candidates: [low, cand('ok')], activeBreakers: new Set(), settings }).best?.machineId).toBe('ok');
+        expect(selectClusterHost({ engine: 'codex', candidates: [low], activeBreakers: new Set(), settings }).best?.machineId).toBe('low');
+        const res = selectClusterHost({
+            engine: 'codex',
+            modelMode: 'gpt-x',
+            candidates: [cand('a', { modelCatalog: ['gpt-y'], quota: { sevenDayRemainingPct: 100 } }), cand('b', { modelCatalog: ['gpt-x'] })],
+            activeBreakers: new Set(),
+            settings,
+        });
+        expect(res.best?.machineId).toBe('b');
+    });
+});
+
+describe('shouldRebalanceClusterSession', () => {
+    it('rebalances hardware pressure at CPU 90% but not 89%, and honors the idle rebalance toggle', () => {
+        const input = (usagePct: number, rebalanceIdleSessions = true) => shouldRebalanceClusterSession({
+            engine: 'claude', currentMachineId: 'cur', activeBreakers: new Set(), settings: { ...settings, rebalanceIdleSessions },
+            candidates: [cand('cur', { cpu: { cores: 8, usagePct } }), cand('peer')],
+        });
+        expect(input(89).rebalance).toBe(false);
+        expect(input(90)).toMatchObject({ rebalance: true, reason: 'hardware_pressure', currentFailure: 'cpu_saturated' });
+        expect(input(90, false).rebalance).toBe(false);
+        const mem = shouldRebalanceClusterSession({ engine: 'claude', currentMachineId: 'cur', activeBreakers: new Set(), settings,
+            candidates: [cand('cur', { memory: { totalBytes: 16e9, availableBytes: 512e6 } }), cand('peer')] });
+        expect(mem).toMatchObject({ rebalance: true, reason: 'hardware_pressure', currentFailure: 'memory_pressure' });
+    });
+    it('always moves off an unhealthy current host', () => {
+        const d = shouldRebalanceClusterSession({ engine: 'claude', candidates: [cand('cur'), cand('peer')], activeBreakers: new Set(['machine:cur']), settings, currentMachineId: 'cur' });
+        expect(d).toMatchObject({ rebalance: true, reason: 'current_unhealthy', currentFailure: 'machine_breaker' });
+        expect(d.target?.machineId).toBe('peer');
+    });
+
+    it('keeps a healthy session in place via hysteresis and moves on quota pressure', () => {
+        const stay = shouldRebalanceClusterSession({
+            engine: 'claude',
+            candidates: [cand('cur', { quota: { sevenDayRemainingPct: 55 } }), cand('peer', { quota: { sevenDayRemainingPct: 70 } })],
+            activeBreakers: new Set(), settings, currentMachineId: 'cur',
+        });
+        expect(stay.rebalance).toBe(false);
+        const move = shouldRebalanceClusterSession({
+            engine: 'claude',
+            candidates: [cand('cur', { quota: { sevenDayRemainingPct: 5, fiveHourRemainingPct: 5 } }), cand('peer', { quota: { sevenDayRemainingPct: 80 } })],
+            activeBreakers: new Set(), settings, currentMachineId: 'cur',
+        });
+        expect(move).toMatchObject({ rebalance: true, reason: 'quota_pressure' });
+        const disabled = shouldRebalanceClusterSession({
+            engine: 'claude',
+            candidates: [cand('cur', { quota: { sevenDayRemainingPct: 5 } }), cand('peer', { quota: { sevenDayRemainingPct: 80 } })],
+            activeBreakers: new Set(), settings: { ...settings, rebalanceIdleSessions: false }, currentMachineId: 'cur',
+        });
+        expect(disabled.rebalance).toBe(false);
+        const delta = shouldRebalanceClusterSession({
+            engine: 'claude',
+            candidates: [cand('cur', { quota: { sevenDayRemainingPct: 25 }, poolActiveSessions: 10, machineActiveSessions: 10 }), cand('peer', { quota: { sevenDayRemainingPct: 100 } })],
+            activeBreakers: new Set(), settings, currentMachineId: 'cur',
+        });
+        expect(delta).toMatchObject({ rebalance: true, reason: 'score_delta' });
+    });
+});
+
+function body(over: Partial<ClusterSyncPushBody> = {}): ClusterSyncPushBody {
+    return {
+        leaseEpoch: 1,
+        engine: 'claude',
+        nativeSessionId: 'native-1',
+        kind: 'full',
+        byteOffset: 0,
+        byteLength: 10,
+        ivBase64: Buffer.alloc(12, 1).toString('base64'),
+        authTagBase64: Buffer.alloc(16, 2).toString('base64'),
+        sha256: 'a'.repeat(64),
+        ciphertextBase64: Buffer.from('cipher-full').toString('base64'),
+        ...over,
+    };
+}
+
+describe('cluster session vault', () => {
+    it('pushes full + append chunks and pulls incrementally with ?sinceSeq', () => {
+        expect(() => pushClusterSyncChunk({ sessionId: 's1', accountId: 'u1', machineId: 'm1', body: body({ kind: 'append' }) })).toThrowError(expect.objectContaining({ code: 'needs_full' }));
+        expect(pushClusterSyncChunk({ sessionId: 's1', accountId: 'u1', machineId: 'm1', body: body() }).seq).toBe(1);
+        expect(() => pushClusterSyncChunk({ sessionId: 's1', accountId: 'u1', machineId: 'm1', body: body({ kind: 'append', byteOffset: 3 }) })).toThrowError(expect.objectContaining({ code: 'offset_mismatch' }));
+        expect(pushClusterSyncChunk({ sessionId: 's1', accountId: 'u1', machineId: 'm1', body: body({ kind: 'append', byteOffset: 10, byteLength: 5, ciphertextBase64: Buffer.from('delta').toString('base64') }) }).seq).toBe(2);
+        const all = pullClusterSyncChunks('s1', 0)!;
+        expect(all.chunks.map((c) => c.seq)).toEqual([1, 2]);
+        expect(all.meta.headByteOffset).toBe(15);
+        const inc = pullClusterSyncChunks('s1', 1)!;
+        expect(inc.chunks.map((c) => c.seq)).toEqual([2]);
+        expect(Buffer.from(inc.chunks[0].ciphertextBase64, 'base64').toString()).toBe('delta');
+        expect(pullClusterSyncChunks('missing')).toBeNull();
+        // compaction: a new full replaces chunks
+        pushClusterSyncChunk({ sessionId: 's1', accountId: 'u1', machineId: 'm1', body: body({ byteLength: 15 }) });
+        expect(readVaultMeta('s1')!.chunks.map((c) => c.seq)).toEqual([3]);
+        expect(existsSync(join(dataDir, 'cluster-sync', 's1', '1.bin'))).toBe(false);
+    });
+
+    it('fences stale writers with 409 stale_lease after advanceLease', () => {
+        pushClusterSyncChunk({ sessionId: 's2', accountId: 'u1', machineId: 'm1', body: body() });
+        expect(advanceClusterLease('s2', 'm2')).toBe(2);
+        expect(() => pushClusterSyncChunk({ sessionId: 's2', accountId: 'u1', machineId: 'm1', body: body({ kind: 'append', byteOffset: 10 }) }))
+            .toThrowError(expect.objectContaining({ status: 409, code: 'stale_lease', currentLeaseEpoch: 2 }));
+        expect(pushClusterSyncChunk({ sessionId: 's2', accountId: 'u1', machineId: 'm2', body: body({ leaseEpoch: 2, kind: 'append', byteOffset: 10, byteLength: 1 }) }).leaseEpoch).toBe(2);
+    });
+
+    it('rejects path traversal, cross-account writes, oversize payloads and unsafe codex paths', () => {
+        expect(() => pushClusterSyncChunk({ sessionId: '../etc', accountId: 'u1', machineId: 'm1', body: body() })).toThrowError(expect.objectContaining({ status: 400 }));
+        expect(() => pullClusterSyncChunks('a/b')).toThrowError(expect.objectContaining({ status: 400 }));
+        pushClusterSyncChunk({ sessionId: 's3', accountId: 'u1', machineId: 'm1', body: body() });
+        expect(() => pushClusterSyncChunk({ sessionId: 's3', accountId: 'u2', machineId: 'm1', body: body() })).toThrowError(expect.objectContaining({ status: 403 }));
+        const big = Buffer.alloc(16 * 1024 * 1024 + 1).toString('base64');
+        expect(() => pushClusterSyncChunk({ sessionId: 's3', accountId: 'u1', machineId: 'm1', body: body({ kind: 'append', byteOffset: 10, ciphertextBase64: big }) })).toThrowError(expect.objectContaining({ status: 413 }));
+        expect(() => pushClusterSyncChunk({ sessionId: 's4', accountId: 'u1', machineId: 'm1', body: body({ codexRelPath: '../../x.jsonl' }) })).toThrow();
+    });
+
+    it('cleans up stale vaults', () => {
+        pushClusterSyncChunk({ sessionId: 's5', accountId: 'u1', machineId: 'm1', body: body() });
+        const old = (Date.now() - 40 * 86400_000) / 1000;
+        utimesSync(join(dataDir, 'cluster-sync', 's5', 'meta.json'), old, old);
+        mkdirSync(join(dataDir, 'cluster-sync', 'fresh'), { recursive: true });
+        expect(cleanupStaleClusterVaults()).toBe(1);
+        expect(existsSync(join(dataDir, 'cluster-sync', 's5'))).toBe(false);
+    });
+});
+
+describe('member clusterAccess policy', () => {
+    it('is fail-closed by default and normalizes engines', () => {
+        expect(resolveEffectiveMemberPolicy('m1', 'member').clusterAccess).toEqual({ enabled: false, engines: [] });
+        expect(normalizeClusterAccess({ enabled: false, engines: ['claude'] })).toEqual({ enabled: false, engines: [] });
+        expect(normalizeClusterAccess({ enabled: true, engines: ['agy', 'claude', 'claude'] })).toEqual({ enabled: true, engines: ['claude', 'agy'] });
+        memberPolicyStore.set('m1', { clusterAccess: { enabled: true, engines: ['codex'] } }, 'admin1');
+        expect(resolveEffectiveMemberPolicy('m1', 'member').clusterAccess).toEqual({ enabled: true, engines: ['codex'] });
+        expect(MemberGovernancePolicyPatchSchema.safeParse({ clusterAccess: { enabled: true, engines: ['gpt'] } }).success).toBe(false);
+        expect(MemberGovernancePolicyPatchSchema.safeParse({ clusterAccess: { enabled: true, engines: [], extra: 1 } }).success).toBe(false);
+    });
+
+    it('flows through onboarding presets', () => {
+        const preset = normalizeOnboardingPreset({ machines: [], extensions: [], policy: { clusterAccess: { enabled: true, engines: ['claude'] } } });
+        expect(preset.policy?.clusterAccess).toEqual({ enabled: true, engines: ['claude'] });
+        expect(hasCustomOnboardingPolicy(preset.policy)).toBe(true);
+        expect(hasCustomOnboardingPolicy({ clusterAccess: { enabled: false, engines: [] } })).toBe(false);
+    });
+});
+
+describe('runtime scope allowlist for cluster routes', () => {
+    const scope = { sessionId: 's1', machineId: 'm1' };
+    it('only allows own-session sync and same-host health signals', async () => {
+        expect(await allowsRuntimeHttp(scope as never, 'POST', '/v1/lmc/cluster/sync/s1/push')).toBe(true);
+        expect(await allowsRuntimeHttp(scope as never, 'GET', '/v1/lmc/cluster/sync/s1/pull')).toBe(true);
+        expect(await allowsRuntimeHttp(scope as never, 'POST', '/v1/lmc/cluster/sync/s2/push')).toBe(false);
+        expect(await allowsRuntimeHttp(scope as never, 'POST', '/v1/lmc/cluster/health-signal', { machineId: 'm1' })).toBe(true);
+        expect(await allowsRuntimeHttp(scope as never, 'POST', '/v1/lmc/cluster/health-signal', { machineId: 'm2' })).toBe(false);
+        expect(await allowsRuntimeHttp(scope as never, 'PATCH', '/v1/lmc/cluster/settings', {})).toBe(false);
+    });
+});
+
+describe('parseClusterPools live metadata & quota snapshot integration', () => {
+    it('merges metadata.cliAccounts poolId with live AccountQuotaSnapshot remaining percentages', () => {
+        const pools = parseClusterPools(
+            null,
+            {
+                cliAccounts: {
+                    claude: { poolId: 'claude-sub-1', label: 'Sub #1' },
+                    agy: { poolId: 'agy-sub-1', label: 'Agy #1' },
+                },
+            },
+            {
+                providers: [
+                    {
+                        engine: 'claude',
+                        windows: [
+                            { id: 'seven_day', remaining: 82, resetsAt: null, durationMins: 10080, pending: false },
+                            { id: 'five_hour', remaining: 91, resetsAt: null, durationMins: 300, pending: false },
+                        ],
+                    },
+                    {
+                        engine: 'agy',
+                        windows: [],
+                        groups: [
+                            {
+                                id: 'gemini',
+                                windows: [
+                                    { id: 'seven_day', remaining: 64, resetsAt: null, durationMins: 10080, pending: false },
+                                    { id: 'five_hour', remaining: 75, resetsAt: null, durationMins: 300, pending: false },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            } as never,
+        );
+        expect(pools.claude).toMatchObject({ poolId: 'claude-sub-1', sevenDayRemainingPct: 82, fiveHourRemainingPct: 91 });
+        expect(pools.agy).toMatchObject({ poolId: 'agy-sub-1', sevenDayRemainingPct: 64, fiveHourRemainingPct: 75 });
+    });
+});
+
+describe('egress-aware cluster scheduling, breakers, and signal fusion', () => {
+    it('isolates egress_unreachable and region_restricted per engine and supports machine-wide egress outage', () => {
+        let now = 2_000_000;
+        const reg = createClusterBreakerRegistry(() => now);
+        reg.record({ kind: 'egress_unreachable', machineId: 'm1', engine: 'agy' });
+        expect(reg.isTripped('engine:m1:agy')).toBe(true);
+        expect(reg.isTripped('engine:m1:claude')).toBe(false);
+        expect(reg.isTripped('machine:m1')).toBe(false);
+
+        reg.record({ kind: 'region_restricted', machineId: 'm2', engine: 'agy' });
+        expect(reg.isTripped('engine:m2:agy')).toBe(true);
+
+        // Machine-wide egress_unreachable when engine is omitted
+        reg.record({ kind: 'egress_unreachable', machineId: 'm3' });
+        expect(reg.isTripped('machine:m3')).toBe(true);
+
+        now += 91_000;
+        expect(reg.isTripped('engine:m1:agy')).toBe(false);
+        expect(reg.isTripped('machine:m3')).toBe(false);
+        expect(reg.isTripped('engine:m2:agy')).toBe(true); // 300s cooldown
+
+        // Newer healthy probe auto-heals an earlier egress_unreachable breaker, but not region_restricted
+        reg.record({ kind: 'egress_unreachable', machineId: 'm4', engine: 'claude' });
+        expect(reg.clearIfOlderThan('engine:m4:claude', now - 10, ['egress_unreachable'])).toBe(false);
+        expect(reg.clearIfOlderThan('engine:m4:claude', now + 50, ['egress_unreachable'])).toBe(true);
+        expect(reg.isTripped('engine:m4:claude')).toBe(false);
+        expect(reg.clearIfOlderThan('engine:m2:agy', now + 50, ['egress_unreachable'])).toBe(false);
+        expect(reg.isTripped('engine:m2:agy')).toBe(true);
+    });
+
+    it('hard-excludes unreachable/region_restricted egress and ranks ok > unknown > degraded', () => {
+        const res = selectClusterHost({
+            engine: 'agy',
+            candidates: [
+                cand('bad', { quota: { sevenDayRemainingPct: 100 }, egress: { status: 'unreachable', error: 'proxy_refused' } }),
+                cand('geo', { quota: { sevenDayRemainingPct: 100 }, egress: { status: 'region_restricted', error: 'quota_region_restricted' } }),
+                cand('deg', { quota: { sevenDayRemainingPct: 65 }, egress: { status: 'degraded', latencyMs: 3200 } }),
+                cand('legacy', { quota: { sevenDayRemainingPct: 65 }, egress: { status: 'unknown' } }),
+                cand('good', { quota: { sevenDayRemainingPct: 65 }, egress: { status: 'ok', latencyMs: 220 } }),
+            ],
+            activeBreakers: new Set(),
+            settings,
+        });
+        expect(res.excluded).toMatchObject({ bad: 'egress_unreachable', geo: 'egress_region_restricted' });
+        expect(res.ranked.map((r) => r.machineId)).toEqual(['good', 'legacy', 'deg']);
+        expect(res.best?.components.egress).toBe(100);
+    });
+
+    it('immediately fails over off unreachable/region_restricted egress even with rebalanceIdleSessions=false, and moves off degraded when enabled', () => {
+        const noAuto = { ...settings, rebalanceIdleSessions: false };
+        const hardMove = shouldRebalanceClusterSession({
+            engine: 'agy',
+            candidates: [
+                cand('cur', { egress: { status: 'region_restricted' } }),
+                cand('peer', { egress: { status: 'ok', latencyMs: 400 } }),
+            ],
+            activeBreakers: new Set(),
+            settings: noAuto,
+            currentMachineId: 'cur',
+        });
+        expect(hardMove).toMatchObject({ rebalance: true, reason: 'current_unhealthy', currentFailure: 'egress_region_restricted' });
+        expect(hardMove.target?.machineId).toBe('peer');
+
+        const degradedMove = shouldRebalanceClusterSession({
+            engine: 'claude',
+            candidates: [
+                cand('cur', { quota: { sevenDayRemainingPct: 70 }, egress: { status: 'degraded', latencyMs: 3500 } }),
+                cand('peer', { quota: { sevenDayRemainingPct: 70 }, egress: { status: 'ok', latencyMs: 250 } }),
+            ],
+            activeBreakers: new Set(),
+            settings: { ...settings, rebalanceIdleSessions: true },
+            currentMachineId: 'cur',
+        });
+        expect(degradedMove).toMatchObject({ rebalance: true, reason: 'egress_degraded' });
+        expect(degradedMove.target?.machineId).toBe('peer');
+    });
+
+    it('fuses daemonState.egressHealth, live quota region_restricted, and traffic egress apply failures cleanly', () => {
+        const now = 10_000_000;
+        const fused = parseClusterEgress({
+            daemonState: {
+                egressHealth: {
+                    checkedAt: now - 30_000,
+                    overall: 'ok',
+                    proxyConfigured: true,
+                    engines: {
+                        claude: { status: 'ok', latencyMs: 420 },
+                        codex: { status: 'degraded', latencyMs: 3100, error: 'high_latency' },
+                        agy: { status: 'ok', latencyMs: 510 },
+                    },
+                },
+            },
+            metadata: { cliAccounts: { claude: { egress: 'UK-1' } } },
+            liveQuotaSnapshot: {
+                providers: [
+                    { engine: 'agy', status: 'region_restricted', capturedAt: now - 60_000, windows: [] },
+                ],
+            } as never,
+            trafficProfile: { id: 'eg1', name: 'EU-Line2', mode: 'proxy', createdAt: '', updatedAt: '' },
+            cliAvailability: { claude: true, codex: true, agy: true },
+            now,
+        });
+        expect(fused.label).toBe('EU-Line2');
+        expect(fused.overall).toBe('degraded');
+        expect(fused.engines.claude).toMatchObject({ status: 'ok', latencyMs: 420, label: 'EU-Line2' });
+        expect(fused.engines.codex).toMatchObject({ status: 'degraded', error: 'high_latency' });
+        expect(fused.engines.agy).toMatchObject({ status: 'region_restricted', error: 'quota_region_restricted' });
+
+        // Stale daemon probe (>180s) falls back to binding failed -> degraded or unknown
+        const stale = parseClusterEgress({
+            daemonState: { egressHealth: { checkedAt: now - 300_000, overall: 'unreachable', proxyConfigured: true, engines: { claude: { status: 'unreachable' } } } },
+            trafficBinding: { egressId: 'eg1', updatedAt: '', lastApplyStatus: 'failed' },
+            cliAvailability: { claude: true },
+            now,
+        });
+        expect(stale.engines.claude?.status).toBe('degraded');
+        expect(stale.engines.claude?.error).toBe('egress_apply_failed');
+        expect(stale.checkedAt).toBeUndefined();
+    });
+});
+
+describe('weekly quota reset-horizon scheduling (resetUrgencyScoreOf)', () => {
+    const NOW = Date.parse('2026-12-14T08:00:00Z');
+    const DAY = 86_400_000;
+
+    it('prefers burning healthy weekly quota that resets sooner over slightly higher long-horizon quota', () => {
+        const soon = cand('soon', {
+            quota: { sevenDayRemainingPct: 60, fiveHourRemainingPct: 80, sevenDayResetsAt: NOW + DAY },
+        });
+        const later = cand('later', {
+            quota: { sevenDayRemainingPct: 68, fiveHourRemainingPct: 80, sevenDayResetsAt: NOW + 6 * DAY },
+        });
+        expect(resetUrgencyScoreOf(soon, NOW)).toBeGreaterThan(resetUrgencyScoreOf(later, NOW) + 25);
+        const res = selectClusterHost({
+            engine: 'agy',
+            candidates: [later, soon],
+            activeBreakers: new Set(),
+            settings,
+            now: NOW,
+        });
+        expect(res.best?.machineId).toBe('soon');
+        expect(res.best?.components.resetUrgency).toBeGreaterThan(75);
+    });
+
+    it('protects near-empty weekly or 5h pools even when reset is imminent, and stays neutral without resetsAt', () => {
+        const nearEmpty7d = cand('empty7d', {
+            quota: { sevenDayRemainingPct: 8, fiveHourRemainingPct: 90, sevenDayResetsAt: NOW + 0.5 * DAY },
+        });
+        const tight5h = cand('tight5h', {
+            quota: { sevenDayRemainingPct: 60, fiveHourRemainingPct: 10, sevenDayResetsAt: NOW + 0.5 * DAY },
+        });
+        const healthyLater = cand('healthy', {
+            quota: { sevenDayRemainingPct: 80, fiveHourRemainingPct: 80, sevenDayResetsAt: NOW + 6 * DAY },
+        });
+        const unknown = cand('unknown', {
+            quota: { sevenDayRemainingPct: 60, fiveHourRemainingPct: 60 },
+        });
+        expect(resetUrgencyScoreOf(nearEmpty7d, NOW)).toBeLessThan(25);
+        expect(resetUrgencyScoreOf(tight5h, NOW)).toBeLessThan(40);
+        expect(resetUrgencyScoreOf(unknown, NOW)).toBe(50);
+        expect(resetUrgencyScoreOf(cand('past', { quota: { sevenDayRemainingPct: 60, sevenDayResetsAt: NOW - 1000 } }), NOW)).toBe(50);
+
+        const res = selectClusterHost({
+            engine: 'claude',
+            candidates: [nearEmpty7d, tight5h, healthyLater],
+            activeBreakers: new Set(),
+            settings,
+            now: NOW,
+        });
+        expect(res.best?.machineId).toBe('healthy');
+    });
+
+    it('parses sevenDayResetsAt from numeric ms, seconds, and ISO strings in parseClusterPools', () => {
+        const iso = '2026-12-18T07:42:00.000Z';
+        const expectedMs = Date.parse(iso);
+        const pools = parseClusterPools(
+            {},
+            {},
+            {
+                providers: [
+                    {
+                        engine: 'claude',
+                        poolId: 'claude-1',
+                        windows: [
+                            { id: 'seven_day', remaining: 70, resetsAt: iso, durationMins: 10080, pending: false },
+                            { id: 'five_hour', remaining: 85, resetsAt: null, durationMins: 300, pending: false },
+                        ],
+                    },
+                    {
+                        engine: 'agy',
+                        poolId: 'agy-1',
+                        groups: [
+                            {
+                                id: 'gemini',
+                                windows: [
+                                    { id: 'seven_day', remaining: 84, resetsAt: expectedMs, durationMins: 10080, pending: false },
+                                    { id: 'five_hour', remaining: 80, resetsAt: null, durationMins: 300, pending: false },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            } as never,
+        );
+        expect(pools.claude?.sevenDayResetsAt).toBe(expectedMs);
+        expect(pools.agy?.sevenDayResetsAt).toBe(expectedMs);
+    });
+
+    it('enforces requiredTags hard filtering and preferredTags soft affinity scoring in selectClusterHost', () => {
+        const hostPlain = {
+            machineId: 'm-plain',
+            mode: 'cluster' as const,
+            active: true,
+            cliAvailability: { agy: true },
+            quota: { sevenDayRemainingPct: 80, fiveHourRemainingPct: 80 },
+            tags: ['linux'],
+        };
+        const hostDb = {
+            machineId: 'm-db',
+            mode: 'cluster' as const,
+            active: true,
+            cliAvailability: { agy: true },
+            quota: { sevenDayRemainingPct: 75, fiveHourRemainingPct: 75 },
+            tags: ['intranet-db', 'windows'],
+        };
+        // Hard filter excludes nodes missing requiredTags
+        const hard = selectClusterHost({
+            engine: 'agy',
+            candidates: [hostPlain, hostDb],
+            activeBreakers: new Set(),
+            settings: DEFAULT_CLUSTER_SETTINGS,
+            requiredTags: ['intranet-db'],
+        });
+        expect(hard.best?.machineId).toBe('m-db');
+        expect(hard.excluded['m-plain']).toBe('missing_required_tags');
+
+        // Soft preference promotes matching tagged host without blocking fallback when none match
+        const soft = selectClusterHost({
+            engine: 'agy',
+            candidates: [hostPlain, hostDb],
+            activeBreakers: new Set(),
+            settings: DEFAULT_CLUSTER_SETTINGS,
+            preferredTags: ['intranet-db'],
+        });
+        expect(soft.best?.machineId).toBe('m-db');
+
+        const fallback = selectClusterHost({
+            engine: 'agy',
+            candidates: [hostPlain],
+            activeBreakers: new Set(),
+            settings: DEFAULT_CLUSTER_SETTINGS,
+            preferredTags: ['intranet-db'],
+        });
+        expect(fallback.best?.machineId).toBe('m-plain');
+    });
+
+    it('computes dynamic memory floor, hardware headroom summaries, sanitized views, and CPU/RAM aware host scoring', () => {
+        const GIB = 1024 ** 3;
+        const MIB = 1024 ** 2;
+        expect(dynamicMemoryFloorBytes(2 * GIB)).toBe(512 * MIB);
+        expect(dynamicMemoryFloorBytes(16 * GIB)).toBe(1.5 * GIB);
+        expect(dynamicMemoryFloorBytes(32 * GIB)).toBe(Math.round(32 * GIB * 0.08));
+
+        const healthySummary = summarizeHardwareHeadroom({
+            memory: { totalBytes: 32 * GIB, availableBytes: 20 * GIB },
+            cpu: { cores: 12, usagePct: 18.4, load1m: 1.8 },
+        });
+        expect(healthySummary).toMatchObject({
+            status: 'ok',
+            memoryTotalGb: 32,
+            memoryAvailableGb: 20,
+            cpuCores: 12,
+            cpuUsagePct: 18.4,
+            load1m: 1.8,
+        });
+        const sanitized = sanitizeHardwareHeadroom(healthySummary);
+        expect(sanitized).toEqual({
+            status: 'ok',
+            memoryAvailablePct: Math.round(healthySummary!.memoryAvailablePct!),
+            cpuIdlePct: Math.round(healthySummary!.cpuIdlePct!),
+        });
+        expect((sanitized as unknown as Record<string, unknown>).memoryTotalGb).toBeUndefined();
+        expect((sanitized as unknown as Record<string, unknown>).cpuCores).toBeUndefined();
+
+        const tightCpuSummary = summarizeHardwareHeadroom({
+            memory: { totalBytes: 32 * GIB, availableBytes: 20 * GIB },
+            cpu: { cores: 8, usagePct: 93 },
+        });
+        expect(tightCpuSummary?.status).toBe('tight');
+
+        const tightMem = cand('m-tight-mem', {
+            quota: { sevenDayRemainingPct: 90, fiveHourRemainingPct: 90 },
+            memory: { totalBytes: 32 * GIB, availableBytes: 1.5 * GIB },
+            cpu: { cores: 8, usagePct: 20 },
+        });
+        const tightCpu = cand('m-tight-cpu', {
+            quota: { sevenDayRemainingPct: 90, fiveHourRemainingPct: 90 },
+            memory: { totalBytes: 32 * GIB, availableBytes: 20 * GIB },
+            cpu: { cores: 8, usagePct: 94 },
+        });
+        const healthy = cand('m-healthy', {
+            quota: { sevenDayRemainingPct: 80, fiveHourRemainingPct: 80 },
+            memory: { totalBytes: 32 * GIB, availableBytes: 22 * GIB },
+            cpu: { cores: 12, usagePct: 15 },
+        });
+        expect(hardwareScoreOf(healthy)).toBeGreaterThan(hardwareScoreOf(tightCpu));
+        const selected = selectClusterHost({
+            engine: 'agy',
+            candidates: [tightMem, tightCpu, healthy],
+            activeBreakers: new Set(),
+            settings: DEFAULT_CLUSTER_SETTINGS,
+        });
+        expect(selected.best?.machineId).toBe('m-healthy');
+        expect(selected.excluded['m-tight-mem']).toBe('memory_pressure');
+        expect(selected.excluded['m-tight-cpu']).toBe('cpu_saturated');
+
+        // Soft fallback: if EVERY online node is under CPU/RAM pressure, still pick the best available rather than failing closed
+        const allTight = selectClusterHost({
+            engine: 'agy',
+            candidates: [tightMem, tightCpu],
+            activeBreakers: new Set(),
+            settings: DEFAULT_CLUSTER_SETTINGS,
+        });
+        expect(allTight.best).toBeDefined();
+
+        // Do not migrate an overloaded host onto a peer below lowQuotaFloorPct (e.g. 0% quota)
+        const zeroQuotaPeer = cand('m-zero-quota', {
+            quota: { sevenDayRemainingPct: 0, fiveHourRemainingPct: 0 },
+            memory: { totalBytes: 32 * GIB, availableBytes: 24 * GIB },
+            cpu: { cores: 12, usagePct: 10 },
+        });
+        const blockedByQuota = shouldRebalanceClusterSession({
+            engine: 'agy',
+            candidates: [tightCpu, zeroQuotaPeer],
+            activeBreakers: new Set(),
+            settings: { ...DEFAULT_CLUSTER_SETTINGS, rebalanceIdleSessions: true },
+            currentMachineId: 'm-tight-cpu',
+        });
+        expect(blockedByQuota.rebalance).toBe(false);
+    });
+
+    it('does not inherit stale trippedAt from an expired unpruned breaker on subsequent session report', () => {
+        let now = 1_000_000;
+        const reg = createClusterBreakerRegistry(() => now);
+        const first = reg.record({ kind: 'region_restricted', machineId: 'm1', engine: 'claude' }, { kind: 'session', accountId: 'u1', admin: false });
+        expect(first?.trippedAt).toBe(1_000_000);
+        // Advance past both the 30s cooldown and the 120s dedup window without calling list()/prune()
+        now += 150_000;
+        const second = reg.record({ kind: 'region_restricted', machineId: 'm1', engine: 'claude' }, { kind: 'session', accountId: 'u1', admin: false });
+        expect(second?.trippedAt).toBe(1_150_000);
+        expect(second?.until).toBe(1_180_000);
+    });
+});

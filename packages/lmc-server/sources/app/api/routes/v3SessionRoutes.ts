@@ -1,0 +1,295 @@
+import { LARGE_JSON_BODY_LIMIT } from '@/app/api/bodyLimits';
+import { readableSession } from '@/lmc/access/sessions';
+import { authorizeDeviceRun } from '@/lmc/access/deviceRuns';
+import { getMessageRouteDrainHandler } from '@/lmc/access/sessionDrainGrace';
+import { accessTransaction } from '@/lmc/access/transaction';
+import { requireCollaborationAgent } from '@/lmc/access/execution';
+import { AccessError } from '@/lmc/access/policy';
+import { multiAccountEnabled } from '@/lmc/access/features';
+import { enforceEncryptedUserMessageGovernance } from '@/lmc/access/messageGovernance';
+import { recordAccountTraffic } from '@/lmc/access/userTelemetry';
+import { createMessagesAndReturn } from '@/lmc/mysqlCompatibility';
+import { buildNewMessageUpdate, eventRouter } from "@/app/events/eventRouter";
+import { db } from "@/storage/db";
+import { allocateSessionSeqBatch, allocateUserSeq } from "@/storage/seq";
+import { randomKeyNaked } from "@/utils/randomKeyNaked";
+import { z } from "zod";
+import { type Fastify } from "../types";
+import { clearActiveBotTurnChannel } from "@/lmc/access/dingtalk/botTurnAttribution";
+
+// Pagination contract:
+//   - after_seq=N  → forward sync: messages with seq > N, ordered ASC.
+//                    Used by the client to pull anything new since the highest
+//                    seq it has already seen.
+//   - before_seq=N → backward paging: messages with seq < N, ordered DESC.
+//                    Used by the client to lazy-load older history when the
+//                    user scrolls up, so opening a long session does not block
+//                    on fetching the entire history first.
+// The two are mutually exclusive. With neither, the route defaults to
+// `after_seq=0` (forward from the start) for backward compatibility.
+const getMessagesQuerySchema = z.object({
+    after_seq: z.coerce.number().int().min(0).optional(),
+    before_seq: z.coerce.number().int().min(1).optional(),
+    limit: z.coerce.number().int().min(1).max(500).default(100)
+}).refine(
+    (data) => !(data.after_seq !== undefined && data.before_seq !== undefined),
+    { message: "after_seq and before_seq are mutually exclusive" }
+);
+
+const sendMessagesBodySchema = z.object({
+    messages: z.array(z.object({
+        content: z.string(),
+        localId: z.string().min(1)
+    })).min(1).max(100)
+});
+
+type SelectedMessage = {
+    id: string;
+    seq: number;
+    content: unknown;
+    localId: string | null;
+    createdAt: Date;
+    updatedAt: Date;
+};
+
+function toResponseMessage(message: SelectedMessage) {
+    return {
+        id: message.id,
+        seq: message.seq,
+        content: message.content,
+        localId: message.localId,
+        createdAt: message.createdAt.getTime(),
+        updatedAt: message.updatedAt.getTime()
+    };
+}
+
+function toSendResponseMessage(message: Omit<SelectedMessage, "content">) {
+    return {
+        id: message.id,
+        seq: message.seq,
+        localId: message.localId,
+        createdAt: message.createdAt.getTime(),
+        updatedAt: message.updatedAt.getTime()
+    };
+}
+
+export function v3SessionRoutes(app: Fastify) {
+    app.get('/v3/sessions/:sessionId/messages', {
+        preHandler: app.authenticate,
+        schema: {
+            params: z.object({
+                sessionId: z.string()
+            }),
+            querystring: getMessagesQuerySchema
+        }
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const { sessionId } = request.params;
+        const { after_seq, before_seq, limit } = request.query;
+
+        reply.header('Cache-Control', 'no-store');
+        const session = await readableSession(userId, sessionId, request.authKind);
+
+        if (!session) {
+            return reply.code(404).send({ error: 'Session not found' });
+        }
+
+        // Backward direction is opt-in via `before_seq`; everything else (no
+        // params, or explicit `after_seq`) keeps the legacy forward semantics.
+        const isBackward = before_seq !== undefined;
+        const where = isBackward
+            ? { sessionId, seq: { lt: before_seq } }
+            : { sessionId, seq: { gt: after_seq ?? 0 } };
+        const orderBy = isBackward
+            ? { seq: 'desc' as const }
+            : { seq: 'asc' as const };
+
+        const messages = await db.sessionMessage.findMany({
+            where,
+            orderBy,
+            take: limit + 1,
+            select: {
+                id: true,
+                seq: true,
+                content: true,
+                localId: true,
+                createdAt: true,
+                updatedAt: true
+            }
+        });
+
+        const hasMore = messages.length > limit;
+        const page = hasMore ? messages.slice(0, limit) : messages;
+
+        if (session.shared && !(await readableSession(userId, sessionId, request.authKind))) return reply.code(404).send({ error: 'Session not found' });
+        return reply.send({
+            messages: page.map(toResponseMessage),
+            hasMore,
+            direction: isBackward ? 'backward' : 'forward',
+        });
+    });
+
+    app.post('/v3/sessions/:sessionId/messages', {
+        bodyLimit: LARGE_JSON_BODY_LIMIT,
+        preHandler: app.authenticate,
+        schema: {
+            params: z.object({
+                sessionId: z.string()
+            }),
+            body: sendMessagesBodySchema
+        }
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const { sessionId } = request.params;
+        const { messages } = request.body;
+
+        if (request.authKind === 'web' && multiAccountEnabled() && await db.lmcDeviceRun.findUnique({ where: { sessionId } })) {
+            try {
+                try {
+                    await accessTransaction(tx => authorizeDeviceRun(tx, sessionId));
+                } catch (error) {
+                    if (
+                        error instanceof AccessError
+                        && error.status === 403
+                        && (error.code === 'device_forbidden' || error.code === 'engine_forbidden')
+                    ) {
+                        const drainHandler = getMessageRouteDrainHandler();
+                        const outcome = drainHandler
+                            ? await drainHandler({ actorId: userId, sessionId }).catch(() => 'none' as const)
+                            : 'none';
+                        if (outcome === 'draining') {
+                            throw new AccessError(409, 'session_draining', '会话正在完成当前回合，完成后将自动切换至其他已授权设备，请稍候重试');
+                        }
+                        if (outcome !== 'drained') {
+                            throw error;
+                        }
+                    } else {
+                        throw error;
+                    }
+                }
+                await requireCollaborationAgent(userId, sessionId);
+            } catch (error) {
+                if (error instanceof AccessError) return reply.code(error.status).send({ error: error.message, code: error.code });
+                throw error;
+            }
+        }
+
+        const session = await db.session.findFirst({
+            where: {
+                id: sessionId,
+                accountId: userId
+            },
+            select: { id: true, metadata: true, dataEncryptionKey: true }
+        });
+
+        if (!session) {
+            return reply.code(404).send({ error: 'Session not found' });
+        }
+
+        const firstMessageByLocalId = new Map<string, { localId: string; content: string }>();
+        for (const message of messages) {
+            if (!firstMessageByLocalId.has(message.localId)) {
+                firstMessageByLocalId.set(message.localId, message);
+            }
+        }
+
+        const uniqueMessages = Array.from(firstMessageByLocalId.values());
+        const totalPayloadBytes = uniqueMessages.reduce((sum, m) => sum + Buffer.byteLength(m.content, 'utf8'), 0);
+        recordAccountTraffic({
+            accountId: userId,
+            rxBytes: request.authKind === 'web' ? totalPayloadBytes : 0,
+            txBytes: request.authKind !== 'web' ? totalPayloadBytes : 0,
+            countRequest: request.authKind === 'web',
+        });
+
+        if (multiAccountEnabled()) {
+            try {
+                await enforceEncryptedUserMessageGovernance({
+                    accountId: userId,
+                    sessionId,
+                    sessionMetadata: session.metadata,
+                    sessionDataEncryptionKey: session.dataEncryptionKey,
+                    ciphertexts: uniqueMessages.map((m) => m.content),
+                    requireUserRole: request.authKind === 'web',
+                });
+            } catch (error) {
+                if (error instanceof AccessError) {
+                    return reply.code(error.status).send({ error: error.message, code: error.code });
+                }
+                throw error;
+            }
+        }
+        // A turn sent from the web or the app is never a robot turn, even on a session a robot also answers.
+        if (request.authKind === 'web') clearActiveBotTurnChannel(sessionId);
+        const contentByLocalId = new Map(uniqueMessages.map((message) => [message.localId, message.content]));
+
+        const txResult = await db.$transaction(async (tx) => {
+            const localIds = uniqueMessages.map((message) => message.localId);
+            const existing = await tx.sessionMessage.findMany({
+                where: {
+                    sessionId,
+                    localId: { in: localIds }
+                },
+                select: {
+                    id: true,
+                    seq: true,
+                    localId: true,
+                    createdAt: true,
+                    updatedAt: true
+                }
+            });
+
+            const existingByLocalId = new Map<string, Omit<SelectedMessage, 'content'>>();
+            for (const message of existing) {
+                if (message.localId) {
+                    existingByLocalId.set(message.localId, message);
+                }
+            }
+
+            const newMessages = uniqueMessages.filter((message) => !existingByLocalId.has(message.localId));
+            const seqs = await allocateSessionSeqBatch(sessionId, newMessages.length, tx);
+
+            const createdMessages = newMessages.length === 0
+                ? []
+                : await createMessagesAndReturn(tx, newMessages.map((message, index) => ({
+                    sessionId, seq: seqs[index],
+                    content: { t: 'encrypted', c: message.content },
+                    localId: message.localId
+                })));
+
+            const responseMessages = [...existing, ...createdMessages].sort((a, b) => a.seq - b.seq);
+
+            return {
+                responseMessages,
+                createdMessages
+            };
+        });
+
+        const createdMessages = [...txResult.createdMessages].sort((a, b) => a.seq - b.seq);
+
+        for (const message of createdMessages) {
+            const content = message.localId ? contentByLocalId.get(message.localId) : null;
+            if (!content) {
+                continue;
+            }
+            const updSeq = await allocateUserSeq(userId);
+            const updatePayload = buildNewMessageUpdate({
+                ...message,
+                content: {
+                    t: 'encrypted',
+                    c: content
+                }
+            }, sessionId, updSeq, randomKeyNaked(12));
+
+            eventRouter.emitUpdate({
+                userId,
+                payload: updatePayload,
+                recipientFilter: { type: 'all-interested-in-session', sessionId }
+            });
+        }
+
+        return reply.send({
+            messages: txResult.responseMessages.map(toSendResponseMessage)
+        });
+    });
+}

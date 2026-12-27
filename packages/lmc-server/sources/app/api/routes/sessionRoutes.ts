@@ -1,0 +1,516 @@
+import { LARGE_JSON_BODY_LIMIT } from '@/app/api/bodyLimits';
+import { eventRouter, buildNewSessionUpdate, buildUpdateSessionUpdate, buildSessionActivityEphemeral } from "@/app/events/eventRouter";
+import { type Fastify } from "../types";
+import { db } from "@/storage/db";
+import { z } from "zod";
+import { Prisma } from "@/generated/client";
+import { log } from "@/utils/log";
+import { randomKeyNaked } from "@/utils/randomKeyNaked";
+import { allocateUserSeq } from "@/storage/seq";
+import { sessionDelete } from "@/app/session/sessionDelete";
+import { loadSharedSessionGrants, readableSession, sessionResponse, visibleSessionRows } from '@/lmc/access/sessions';
+import { activityCache } from "@/app/presence/sessionCache";
+
+const OWN_SESSIONS_DEFAULT_LIMIT = 250;
+const OWN_SESSIONS_WITH_SHARED_LIMIT = 250;
+const SHARED_SESSIONS_POOL_LIMIT = 250;
+
+const SESSION_LIST_SELECT = {
+    accountId: true,
+    id: true,
+    seq: true,
+    createdAt: true,
+    updatedAt: true,
+    metadata: true,
+    metadataVersion: true,
+    agentState: true,
+    agentStateVersion: true,
+    dataEncryptionKey: true,
+    projectId: true,
+    active: true,
+    lastActiveAt: true,
+} as const;
+
+export function sessionRoutes(app: Fastify) {
+
+    // Sessions API (split-pool own + shared queries with optional delta sync via changedSince)
+    app.get('/v1/sessions', {
+        preHandler: app.authenticate,
+        schema: {
+            querystring: z.object({
+                changedSince: z.coerce.number().int().positive().optional(),
+                ownChangedSince: z.coerce.number().int().min(0).optional(),
+                sharedChangedSince: z.coerce.number().int().min(0).optional(),
+            }).optional(),
+        },
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const query = request.query || {};
+        const serverTime = Date.now();
+        const ownSinceMs = query.ownChangedSince !== undefined
+            ? (query.ownChangedSince > 0 ? query.ownChangedSince : undefined)
+            : query.changedSince;
+        const sharedSinceMs = query.sharedChangedSince !== undefined
+            ? (query.sharedChangedSince > 0 ? query.sharedChangedSince : undefined)
+            : query.changedSince;
+        const ownSinceDate = ownSinceMs ? new Date(ownSinceMs) : undefined;
+        const sharedSinceDate = sharedSinceMs ? new Date(sharedSinceMs) : undefined;
+
+        reply.header('Cache-Control', 'no-store');
+        const { sharedIds, grantsBySessionId } = await loadSharedSessionGrants(userId, request.authKind);
+        const ownLimit = sharedIds.length > 0 ? OWN_SESSIONS_WITH_SHARED_LIMIT : OWN_SESSIONS_DEFAULT_LIMIT;
+
+        // Pool 1 uses the composite (accountId, updatedAt DESC) index directly.
+        // Pool 2 uses the clustered PRIMARY KEY (id IN ...) independently so
+        // admin own sessions and shared member sessions never evict each other.
+        const ownQuery = db.session.findMany({
+            where: ownSinceDate
+                ? { accountId: userId, updatedAt: { gt: ownSinceDate } }
+                : { accountId: userId },
+            orderBy: { updatedAt: 'desc' },
+            take: ownLimit,
+            select: SESSION_LIST_SELECT,
+        });
+
+        let sharedQuery: Promise<Awaited<typeof ownQuery>>;
+        if (sharedIds.length === 0) {
+            sharedQuery = Promise.resolve([]);
+        } else if (sharedSinceDate) {
+            const newlyGrantedIds = sharedIds.filter((id) => {
+                const grant = grantsBySessionId.get(id);
+                return Boolean(grant && (grant.policyUpdatedAt > sharedSinceDate || grant.grantCreatedAt > sharedSinceDate));
+            });
+            sharedQuery = db.session.findMany({
+                where: newlyGrantedIds.length > 0
+                    ? {
+                        id: { in: sharedIds },
+                        OR: [{ updatedAt: { gt: sharedSinceDate } }, { id: { in: newlyGrantedIds } }],
+                    }
+                    : { id: { in: sharedIds }, updatedAt: { gt: sharedSinceDate } },
+                orderBy: [{ active: 'desc' }, { updatedAt: 'desc' }],
+                take: SHARED_SESSIONS_POOL_LIMIT,
+                select: SESSION_LIST_SELECT,
+            });
+        } else {
+            sharedQuery = db.session.findMany({
+                where: { id: { in: sharedIds } },
+                orderBy: [{ active: 'desc' }, { updatedAt: 'desc' }],
+                take: SHARED_SESSIONS_POOL_LIMIT,
+                select: SESSION_LIST_SELECT,
+            });
+        }
+
+        const [ownSessions, sharedSessions] = await Promise.all([ownQuery, sharedQuery]);
+        const byId = new Map<string, (typeof ownSessions)[number]>();
+        for (const row of ownSessions) byId.set(row.id, row);
+        for (const row of sharedSessions) {
+            if (!byId.has(row.id)) byId.set(row.id, row);
+        }
+        const sessions = [...byId.values()].sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
+        const visible = await visibleSessionRows(userId, request.authKind, sessions, grantsBySessionId);
+
+        return reply.send({
+            sharedSessionIds: sharedIds,
+            serverTime,
+            delta: Boolean(ownSinceDate || sharedSinceDate),
+            sessions: visible.map((v) => ({
+                id: v.id,
+                seq: v.seq,
+                createdAt: v.createdAt.getTime(),
+                updatedAt: v.updatedAt.getTime(),
+                active: v.active,
+                activeAt: v.lastActiveAt.getTime(),
+                metadata: v.metadata,
+                metadataVersion: v.metadataVersion,
+                agentState: v.agentState,
+                agentStateVersion: v.agentStateVersion,
+                dataEncryptionKey: v.dataEncryptionKey ? Buffer.from(v.dataEncryptionKey).toString('base64') : null,
+                projectId: v.projectId,
+                ownerAccountId: v.ownerAccountId,
+                shared: v.shared, accessVersion: v.accessVersion, accessActions: v.accessActions,
+                lastMessage: null,
+            })),
+        });
+    });
+
+    // V2 Sessions API - Active sessions only
+    app.get('/v2/sessions/active', {
+        preHandler: app.authenticate,
+        schema: {
+            querystring: z.object({
+                limit: z.coerce.number().int().min(1).max(500).default(150)
+            }).optional()
+        }
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const limit = request.query?.limit || 150;
+
+        reply.header('Cache-Control', 'no-store');
+        const { sharedIds, grantsBySessionId } = await loadSharedSessionGrants(userId, request.authKind);
+        const sessions = await db.session.findMany({
+            where: {
+                OR: [{ accountId: userId }, { id: { in: sharedIds } }],
+                active: true,
+                lastActiveAt: { gt: new Date(Date.now() - 1000 * 60 * 15) /* 15 minutes */ }
+            },
+            orderBy: { lastActiveAt: 'desc' },
+            take: limit,
+            select: SESSION_LIST_SELECT
+        });
+
+        return reply.send({
+            sharedSessionIds: sharedIds,
+            sessions: (await visibleSessionRows(userId, request.authKind, sessions, grantsBySessionId)).map((v) => ({
+                id: v.id,
+                seq: v.seq,
+                createdAt: v.createdAt.getTime(),
+                updatedAt: v.updatedAt.getTime(),
+                active: v.active,
+                activeAt: v.lastActiveAt.getTime(),
+                metadata: v.metadata,
+                metadataVersion: v.metadataVersion,
+                agentState: v.agentState,
+                agentStateVersion: v.agentStateVersion,
+                dataEncryptionKey: v.dataEncryptionKey ? Buffer.from(v.dataEncryptionKey).toString('base64') : null,
+                projectId: v.projectId,
+                ownerAccountId: v.ownerAccountId,
+                shared: v.shared, accessVersion: v.accessVersion, accessActions: v.accessActions,
+            }))
+        });
+    });
+
+    // V2 Sessions API - Cursor-based pagination with change tracking
+    app.get('/v2/sessions', {
+        preHandler: app.authenticate,
+        schema: {
+            querystring: z.object({
+                cursor: z.string().optional(),
+                limit: z.coerce.number().int().min(1).max(200).default(50),
+                changedSince: z.coerce.number().int().positive().optional()
+            }).optional()
+        }
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const { cursor, limit = 50, changedSince } = request.query || {};
+
+        // Decode cursor - simple ID-based cursor
+        let cursorSessionId: string | undefined;
+        if (cursor) {
+            if (cursor.startsWith('cursor_v1_')) {
+                cursorSessionId = cursor.substring(10);
+            } else {
+                return reply.code(400).send({ error: 'Invalid cursor format' });
+            }
+        }
+
+        // Build where clause
+        reply.header('Cache-Control', 'no-store');
+        const { sharedIds, grantsBySessionId } = await loadSharedSessionGrants(userId, request.authKind);
+        const where: Prisma.SessionWhereInput = { OR: [{ accountId: userId }, { id: { in: sharedIds } }] };
+
+        // Add changedSince filter (just a filter, doesn't affect pagination)
+        if (changedSince) {
+            where.AND = [{ OR: [{ updatedAt: { gt: new Date(changedSince) } }, { id: { in: sharedIds } }] }];
+        }
+
+        // Add cursor pagination - always by ID descending (most recent first)
+        if (cursorSessionId) {
+            where.id = {
+                lt: cursorSessionId  // Get sessions with ID less than cursor (for desc order)
+            };
+        }
+
+        // Always sort by ID descending for consistent pagination
+        const orderBy = { id: 'desc' as const };
+
+        const sessions = await db.session.findMany({
+            where,
+            orderBy,
+            take: limit + 1, // Fetch one extra to determine if there are more
+            select: {
+                accountId: true,
+                id: true,
+                seq: true,
+                createdAt: true,
+                updatedAt: true,
+                metadata: true,
+                metadataVersion: true,
+                agentState: true,
+                agentStateVersion: true,
+                dataEncryptionKey: true,
+                projectId: true,
+                active: true,
+                lastActiveAt: true,
+            }
+        });
+
+        // Check if there are more results
+        const hasNext = sessions.length > limit;
+        const resultSessions = hasNext ? sessions.slice(0, limit) : sessions;
+
+        // Generate next cursor - simple ID-based cursor
+        let nextCursor: string | null = null;
+        if (hasNext && resultSessions.length > 0) {
+            const lastSession = resultSessions[resultSessions.length - 1];
+            nextCursor = `cursor_v1_${lastSession.id}`;
+        }
+
+        return reply.send({
+            sharedSessionIds: sharedIds,
+            sessions: (await visibleSessionRows(userId, request.authKind, resultSessions, grantsBySessionId)).map((v) => ({
+                id: v.id,
+                seq: v.seq,
+                createdAt: v.createdAt.getTime(),
+                updatedAt: v.updatedAt.getTime(),
+                active: v.active,
+                activeAt: v.lastActiveAt.getTime(),
+                metadata: v.metadata,
+                metadataVersion: v.metadataVersion,
+                agentState: v.agentState,
+                agentStateVersion: v.agentStateVersion,
+                dataEncryptionKey: v.dataEncryptionKey ? Buffer.from(v.dataEncryptionKey).toString('base64') : null,
+                projectId: v.projectId,
+                ownerAccountId: v.ownerAccountId,
+                shared: v.shared, accessVersion: v.accessVersion, accessActions: v.accessActions,
+            })),
+            nextCursor,
+            hasNext
+        });
+    });
+
+    app.get('/v1/sessions/:sessionId', {
+        preHandler: app.authenticate,
+        schema: { params: z.object({ sessionId: z.string() }) },
+    }, async (request, reply) => {
+        reply.header('Cache-Control', 'no-store');
+        const session = await readableSession(request.userId, request.params.sessionId, request.authKind);
+        if (!session) return reply.code(404).send({ error: 'Session not found' });
+        return { session: sessionResponse(session) };
+    });
+
+    // Create or load session by tag
+    app.post('/v1/sessions', {
+        bodyLimit: LARGE_JSON_BODY_LIMIT,
+        schema: {
+            body: z.object({
+                tag: z.string(),
+                metadata: z.string(),
+                agentState: z.string().nullish(),
+                dataEncryptionKey: z.string().nullish(),
+                projectId: z.string().nullish()
+            })
+        },
+        preHandler: app.authenticate
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const { tag, metadata, dataEncryptionKey, projectId } = request.body;
+
+        if (projectId !== undefined && projectId !== null) {
+            const project = await db.project.findFirst({
+                where: { id: projectId, accountId: userId },
+                select: { id: true }
+            });
+            if (!project) return reply.code(404).send({ error: 'Project not found' });
+        }
+
+        const session = await db.session.findFirst({
+            where: {
+                accountId: userId,
+                tag: tag
+            }
+        });
+        if (session) {
+            log({ module: 'session-create', sessionId: session.id, userId, tag }, `Found existing session: ${session.id} for tag ${tag}`);
+
+            let sessionForResponse = session;
+            if (projectId !== undefined && projectId !== session.projectId) {
+                sessionForResponse = await db.session.update({
+                    where: { id: session.id },
+                    data: { projectId }
+                });
+                const updateSeq = await allocateUserSeq(userId);
+                eventRouter.emitUpdate({
+                    userId,
+                    payload: buildUpdateSessionUpdate(session.id, updateSeq, randomKeyNaked(12), undefined, undefined, projectId),
+                    recipientFilter: { type: 'user-scoped-only' }
+                });
+            }
+
+            // Session is starting back up - stop ignoring its heartbeats if it was stopped
+            activityCache.resumeSessionUpdates(session.id);
+
+            return reply.send({
+                session: {
+                    id: sessionForResponse.id,
+                    seq: sessionForResponse.seq,
+                    metadata: sessionForResponse.metadata,
+                    metadataVersion: sessionForResponse.metadataVersion,
+                    agentState: sessionForResponse.agentState,
+                    agentStateVersion: sessionForResponse.agentStateVersion,
+                    dataEncryptionKey: sessionForResponse.dataEncryptionKey ? Buffer.from(sessionForResponse.dataEncryptionKey).toString('base64') : null,
+                    projectId: sessionForResponse.projectId,
+                    active: sessionForResponse.active,
+                    activeAt: sessionForResponse.lastActiveAt.getTime(),
+                    createdAt: sessionForResponse.createdAt.getTime(),
+                    updatedAt: sessionForResponse.updatedAt.getTime(),
+                    lastMessage: null
+                }
+            });
+        } else {
+
+            // Resolve seq
+            const updSeq = await allocateUserSeq(userId);
+
+            // Create session
+            log({ module: 'session-create', userId, tag }, `Creating new session for user ${userId} with tag ${tag}`);
+            const session = await db.session.create({
+                data: {
+                    accountId: userId,
+                    tag: tag,
+                    metadata: metadata,
+                    dataEncryptionKey: dataEncryptionKey ? new Uint8Array(Buffer.from(dataEncryptionKey, 'base64')) : undefined,
+                    projectId: projectId ?? null
+                }
+            });
+            log({ module: 'session-create', sessionId: session.id, userId }, `Session created: ${session.id}`);
+
+            // Emit new session update
+            const updatePayload = buildNewSessionUpdate(session, updSeq, randomKeyNaked(12));
+            log({
+                module: 'session-create',
+                userId,
+                sessionId: session.id,
+                updateType: 'new-session',
+                updatePayload: JSON.stringify(updatePayload)
+            }, `Emitting new-session update to user-scoped connections`);
+            eventRouter.emitUpdate({
+                userId,
+                payload: updatePayload,
+                recipientFilter: { type: 'user-scoped-only' }
+            });
+
+            return reply.send({
+                session: {
+                    id: session.id,
+                    seq: session.seq,
+                    metadata: session.metadata,
+                    metadataVersion: session.metadataVersion,
+                    agentState: session.agentState,
+                    agentStateVersion: session.agentStateVersion,
+                    dataEncryptionKey: session.dataEncryptionKey ? Buffer.from(session.dataEncryptionKey).toString('base64') : null,
+                    projectId: session.projectId,
+                    active: session.active,
+                    activeAt: session.lastActiveAt.getTime(),
+                    createdAt: session.createdAt.getTime(),
+                    updatedAt: session.updatedAt.getTime(),
+                    lastMessage: null
+                }
+            });
+        }
+    });
+
+    app.get('/v1/sessions/:sessionId/messages', {
+        schema: {
+            params: z.object({
+                sessionId: z.string()
+            })
+        },
+        preHandler: app.authenticate
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const { sessionId } = request.params;
+
+        // Verify session belongs to user
+        reply.header('Cache-Control', 'no-store');
+        const session = await readableSession(userId, sessionId, request.authKind);
+
+        if (!session) {
+            return reply.code(404).send({ error: 'Session not found' });
+        }
+
+        const messages = await db.sessionMessage.findMany({
+            where: { sessionId },
+            orderBy: [
+                { createdAt: 'desc' },
+                { seq: 'desc' }
+            ],
+            take: 150,
+            select: {
+                id: true,
+                seq: true,
+                localId: true,
+                content: true,
+                createdAt: true,
+                updatedAt: true
+            }
+        });
+
+        if (session.shared && !(await readableSession(userId, sessionId, request.authKind))) return reply.code(404).send({ error: 'Session not found' });
+        return reply.send({
+            messages: messages.map((v) => ({
+                id: v.id,
+                seq: v.seq,
+                content: v.content,
+                localId: v.localId,
+                createdAt: v.createdAt.getTime(),
+                updatedAt: v.updatedAt.getTime()
+            }))
+        });
+    });
+
+    // Archive session (force deactivate)
+    app.post('/v1/sessions/:sessionId/archive', {
+        schema: {
+            params: z.object({
+                sessionId: z.string()
+            })
+        },
+        preHandler: app.authenticate
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const { sessionId } = request.params;
+
+        const result = await db.session.updateMany({
+            where: { id: sessionId, accountId: userId },
+            data: { active: false, lastActiveAt: new Date() }
+        });
+
+        if (result.count === 0) {
+            return reply.code(404).send({ error: 'Session not found' });
+        }
+
+        activityCache.clearSessionUpdates(sessionId);
+
+        // Notify all clients about the session deactivation
+        const sessionActivity = buildSessionActivityEphemeral(sessionId, false, Date.now(), false);
+        eventRouter.emitEphemeral({
+            userId,
+            payload: sessionActivity,
+            recipientFilter: { type: 'user-scoped-only' }
+        });
+
+        return reply.send({ success: true });
+    });
+
+    // Delete session
+    app.delete('/v1/sessions/:sessionId', {
+        schema: {
+            params: z.object({
+                sessionId: z.string()
+            })
+        },
+        preHandler: app.authenticate
+    }, async (request, reply) => {
+        const userId = request.userId;
+        const { sessionId } = request.params;
+
+        const deleted = await sessionDelete({ uid: userId }, sessionId);
+
+        if (!deleted) {
+            return reply.code(404).send({ error: 'Session not found or not owned by user' });
+        }
+
+        activityCache.clearSessionUpdates(sessionId);
+        return reply.send({ success: true });
+    });
+}

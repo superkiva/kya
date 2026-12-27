@@ -1,0 +1,754 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider        = "prisma-client-js"
+  output          = "../sources/generated/client"
+  previewFeatures = ["metrics", "relationJoins", "driverAdapters"]
+}
+
+generator json {
+  provider = "prisma-json-types-generator"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+//
+// Account
+//
+
+model Account {
+  id              String      @id @default(cuid())
+  role            LmcAccountRole @default(member)
+  enabled         Boolean     @default(true)
+  accessVersion   Int         @default(0)
+  resourcePolicies LmcResourcePolicy[]
+  resourceGrants  LmcResourceGrant[]
+  invitations    LmcInvitation[]
+  publicKey       String      @unique
+  lmcPasswordHash String?     @db.Text
+  lmcSecret       String?     @db.Text
+  lmcLogins       LmcLogin[]
+  dingtalkBinding LmcDingtalkBinding?
+  oidcBinding     LmcOidcBinding?
+  seq             Int         @default(0)
+  feedSeq         BigInt      @default(0)
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+  settings        String?     @db.LongText
+  settingsVersion Int         @default(0)
+  githubUserId    String?     @unique
+  githubUser      GithubUser? @relation(fields: [githubUserId], references: [id])
+
+  // Profile
+  firstName String?
+  lastName  String?
+  username  String? @unique
+  /// [ImageRef]
+  avatar    Json?
+
+  Session                    Session[]
+  AccountPushToken           AccountPushToken[]
+  AccountWebPushSubscription AccountWebPushSubscription[]
+  TerminalAuthRequest TerminalAuthRequest[]
+  AccountAuthRequest  AccountAuthRequest[]
+  UsageReport         UsageReport[]
+  Machine             Machine[]
+  Project             Project[]
+  AgentMail           AgentMail[]
+  AgentDirectoryEntry AgentDirectoryEntry[]
+  UploadedFile        UploadedFile[]
+  ServiceAccountToken ServiceAccountToken[]
+  RelationshipsFrom   UserRelationship[]    @relation("RelationshipsFrom")
+  RelationshipsTo     UserRelationship[]    @relation("RelationshipsTo")
+  Artifact            Artifact[]
+  FileAsset           FileAsset[]
+  FileDelivery        FileDelivery[]
+  FileShare           FileShare[]
+  AccessKey           AccessKey[]
+  UserFeedItem        UserFeedItem[]
+  UserKVStore         UserKVStore[]
+  VoiceConversation   VoiceConversation[]
+}
+
+enum LmcAccountRole {
+  admin
+  member
+  co_admin
+}
+
+model LmcAccessLock {
+  id Int @id
+}
+
+enum LmcResourceKind {
+  session
+  machine
+  project
+  file
+  provider
+  tool
+  memory
+}
+
+// No public registration. Invitations contain only a hash, never the bearer secret.
+model LmcInvitation {
+  id          String   @id @default(cuid())
+  tokenHash   String   @unique @db.Char(64)
+  createdById String
+  createdBy   Account  @relation(fields: [createdById], references: [id])
+  expiresAt   DateTime
+  consumedAt  DateTime?
+  revokedAt   DateTime?
+  createdAt   DateTime @default(now())
+
+  @@index([createdById, createdAt])
+}
+
+// The resource adapter validates the real resource and its owner on every access.
+// An ACL entry alone never creates a resource or authorizes a different owner.
+model LmcResourcePolicy {
+  id             String          @id @default(cuid())
+  kind           LmcResourceKind
+  resourceId     String
+  ownerAccountId String
+  owner          Account         @relation(fields: [ownerAccountId], references: [id])
+  version        Int             @default(0)
+  adminManaged   Boolean         @default(false)
+  grants         LmcResourceGrant[]
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  @@unique([kind, resourceId])
+  @@index([ownerAccountId, kind])
+}
+
+model LmcResourceGrant {
+  policyId    String
+  policy      LmcResourcePolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  accountId   String
+  account     Account          @relation(fields: [accountId], references: [id])
+  actions     Json
+  keyEnvelope Bytes?           @db.Blob
+  createdAt   DateTime         @default(now())
+
+  @@id([policyId, accountId])
+  @@index([accountId, policyId])
+}
+
+// Deliberately excludes encrypted material, credentials and content.
+model LmcAccessAudit {
+  id         String   @id @default(cuid())
+  actorId    String
+  action     String
+  targetId   String
+  kind       String
+  before     Json?
+  after      Json?
+  createdAt  DateTime @default(now())
+
+  @@index([targetId, createdAt])
+  @@index([actorId, createdAt])
+}
+
+// A shared prompt is admitted once, then re-authorized when the Agent takes it
+// from its queue. No prompt text or provider credentials are stored here.
+model LmcSharedCommand {
+  id            String   @id
+  sessionId     String
+  actorId       String
+  requestId     String
+  policyVersion Int
+  state         String   @default("queued")
+  createdAt     DateTime @default(now())
+  claimedAt     DateTime?
+
+  @@unique([sessionId, actorId, requestId])
+  @@index([sessionId, state])
+}
+
+// Device-bound execution is separate from LMC session ownership. Tokens handed
+// to the host are scoped to this one session, never to the creator's account.
+model LmcDeviceRun {
+  sessionId     String @id
+  accountId     String
+  machineId     String
+  hostOwnerId   String
+  engine        String
+  requestId     String
+  launchId      String
+  policyVersion Int
+  state         String @default("pending")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([accountId, requestId])
+  @@index([machineId, state])
+}
+
+model TerminalAuthRequest {
+  pollHash          String?   @db.Char(64)
+  consumedAt        DateTime?
+  id                String    @id @default(cuid())
+  publicKey         String    @unique
+  supportsV2        Boolean   @default(false)
+  response          String?   @db.LongText
+  responseAccountId String?
+  responseAccount   Account?  @relation(fields: [responseAccountId], references: [id])
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+}
+
+model AccountAuthRequest {
+  id                String   @id @default(cuid())
+  publicKey         String   @unique
+  response          String?  @db.LongText
+  responseAccountId String?
+  responseAccount   Account? @relation(fields: [responseAccountId], references: [id])
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+}
+
+model AccountPushToken {
+  id        String   @id @default(cuid())
+  accountId String
+  account   Account  @relation(fields: [accountId], references: [id])
+  token     String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([accountId, token])
+}
+
+model AccountWebPushSubscription {
+  id            String    @id @default(cuid())
+  accountId     String
+  account       Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  endpointHash  String    @db.Char(64)
+  endpoint      String    @db.Text
+  p256dh        String    @db.VarChar(128)
+  auth          String    @db.VarChar(64)
+  label         String    @db.VarChar(80)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  lastSuccessAt DateTime?
+  failureCount  Int       @default(0)
+
+  @@unique([accountId, endpointHash])
+}
+
+//
+// Sessions
+//
+
+/// Agent-to-agent mail. The body is sealed with a key derived from the
+/// account secret and held only by paired agents, so the row is ciphertext at
+/// rest and a stolen agent credential reaches this channel and nothing else.
+model AgentMail {
+  id            String    @id @default(cuid())
+  accountId     String
+  account       Account   @relation(fields: [accountId], references: [id])
+  toSessionId   String
+  fromSessionId String
+  body          String    @db.LongText
+  hop           Int       @default(1)
+  deliveredAt   DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([accountId, toSessionId, deliveredAt])
+}
+
+/// What each live session tells the other agents about itself: device, engine
+/// and title, sealed with the same channel key. Sessions cannot read each
+/// other's metadata — it uses a per-session key — so a directory they can all
+/// read is the only way for one agent to name another.
+model AgentDirectoryEntry {
+  id        String   @id @default(cuid())
+  accountId String
+  account   Account  @relation(fields: [accountId], references: [id])
+  sessionId String   @unique
+  body      String   @db.LongText
+  updatedAt DateTime @updatedAt
+
+  @@index([accountId, updatedAt])
+}
+
+model Session {
+  id                String           @id @default(cuid())
+  tag               String
+  accountId         String
+  account           Account          @relation(fields: [accountId], references: [id])
+  projectId         String?
+  project           Project?         @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  metadata          String           @db.LongText
+  metadataVersion   Int              @default(0)
+  agentState        String?          @db.LongText
+  agentStateVersion Int              @default(0)
+  dataEncryptionKey Bytes?           @db.LongBlob
+  seq               Int              @default(0)
+  active            Boolean          @default(true)
+  lastActiveAt      DateTime         @default(now())
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+  messages          SessionMessage[]
+  usageReports      UsageReport[]
+  accessKeys        AccessKey[]
+
+  @@unique([accountId, tag])
+  @@index([accountId, updatedAt(sort: Desc)])
+  @@index([projectId])
+}
+
+//
+// Projects
+//
+
+model Project {
+  id                String    @id @default(cuid())
+  accountId         String
+  account           Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  externalId        String
+  metadata          String    @db.LongText
+  metadataVersion   Int       @default(1)
+  dataEncryptionKey Bytes?    @db.LongBlob
+  avatarRef         String?
+  avatarPreview     String?   @db.LongText
+  avatarVersion     Int       @default(0)
+  seq               Int       @default(0)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  sessions          Session[]
+
+  @@unique([accountId, externalId])
+  @@index([accountId, updatedAt(sort: Desc)])
+}
+
+model SessionMessage {
+  id        String   @id @default(cuid())
+  sessionId String
+  session   Session  @relation(fields: [sessionId], references: [id])
+  localId   String?
+  seq       Int
+  /// [SessionMessageContent]
+  content   Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([sessionId, localId])
+  @@index([sessionId, seq])
+}
+
+//
+// Github
+//
+
+model GithubUser {
+  id        String    @id
+  /// [GitHubProfile]
+  profile   Json
+  token     Bytes?    @db.LongBlob
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  Account   Account[]
+}
+
+model GithubOrganization {
+  id        String   @id
+  /// [GitHubOrg]
+  profile   Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+//
+// Utility
+//
+
+model GlobalLock {
+  key       String   @id @default(cuid())
+  value     String   @db.LongText
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  expiresAt DateTime
+}
+
+model RepeatKey {
+  key       String   @id
+  value     String   @db.LongText
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+}
+
+model SimpleCache {
+  key       String   @id
+  value     String   @db.LongText
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+//
+// Usage Reporting
+//
+
+model UsageReport {
+  id        String   @id @default(cuid())
+  key       String
+  accountId String
+  account   Account  @relation(fields: [accountId], references: [id])
+  sessionId String?
+  session   Session? @relation(fields: [sessionId], references: [id])
+  /// [UsageReportData]
+  data      Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([accountId, sessionId, key])
+  @@index([accountId])
+  @@index([sessionId])
+  @@index([createdAt])
+  @@index([accountId, createdAt])
+  @@index([accountId, updatedAt])
+}
+
+//
+// Machines
+//
+
+model Machine {
+  id                 String      @id
+  accountId          String
+  account            Account     @relation(fields: [accountId], references: [id])
+  metadata           String      @db.LongText // Encrypted - contains static machine info
+  metadataVersion    Int         @default(0)
+  daemonState        String?     @db.LongText // Encrypted - contains dynamic daemon state
+  daemonStateVersion Int         @default(0)
+  dataEncryptionKey  Bytes?      @db.LongBlob
+  seq                Int         @default(0)
+  active             Boolean     @default(true)
+  lastActiveAt       DateTime    @default(now())
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+  accessKeys         AccessKey[]
+
+  @@unique([accountId, id])
+  @@index([accountId])
+}
+
+model UploadedFile {
+  id        String   @id @default(cuid())
+  accountId String
+  account   Account  @relation(fields: [accountId], references: [id])
+  path      String
+  width     Int?
+  height    Int?
+  thumbhash String?
+  reuseKey  String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([accountId, path])
+  @@index([accountId])
+}
+
+model FileAsset {
+  runtimeSessionId String?
+  id        String @id
+  accountId String
+  account Account @relation(fields: [accountId], references: [id])
+  size BigInt
+  partCount Int
+  keyMode String
+  ownerKey Bytes @db.Blob
+  manifest Bytes? @db.MediumBlob
+  state String @default("uploading")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  parts FileAssetPart[]
+  deliveries FileDelivery[]
+  shares FileShare[]
+  @@index([accountId, state, createdAt])
+}
+
+model FileShare {
+  id String @id
+  accountId String
+  account Account @relation(fields: [accountId], references: [id])
+  assetId String
+  asset FileAsset @relation(fields: [assetId], references: [id])
+  tokenHash String @db.Char(64)
+  keyEnvelope Bytes @db.Blob
+  ttlHours Int
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime @default(now())
+  @@index([accountId, assetId, createdAt])
+  @@index([accountId, expiresAt])
+}
+
+model FileAssetPart {
+  assetId String
+  asset FileAsset @relation(fields: [assetId], references: [id])
+  index Int
+  size Int
+  sha256 String @db.Char(64)
+  @@id([assetId, index])
+}
+
+model FileDelivery {
+  id String @id
+  accountId String
+  account Account @relation(fields: [accountId], references: [id])
+  assetId String
+  asset FileAsset @relation(fields: [assetId], references: [id])
+  sessionId String
+  ciphertext Bytes @db.Blob
+  state String @default("pending")
+  receipt Bytes? @db.Blob
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([accountId, sessionId, state, createdAt])
+  @@index([accountId, assetId, createdAt])
+}
+
+model ServiceAccountToken {
+  id         String    @id @default(cuid())
+  accountId  String
+  account    Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  vendor     String
+  token      Bytes     @db.LongBlob // Encrypted token
+  metadata   Json? // Optional vendor metadata
+  lastUsedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@unique([accountId, vendor])
+  @@index([accountId])
+}
+
+//
+// Artifacts
+//
+
+model Artifact {
+  id                String   @id // UUID provided by client
+  accountId         String
+  account           Account  @relation(fields: [accountId], references: [id])
+  header            Bytes    @db.LongBlob // Encrypted header (can contain JSON)
+  headerVersion     Int      @default(0)
+  body              Bytes    @db.LongBlob // Encrypted body
+  bodyVersion       Int      @default(0)
+  dataEncryptionKey Bytes    @db.LongBlob // Encryption key for this artifact
+  seq               Int      @default(0)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([accountId])
+  @@index([accountId, updatedAt(sort: Desc)])
+}
+
+//
+// Access Keys
+//
+
+model AccessKey {
+  id          String   @id @default(cuid())
+  accountId   String
+  account     Account  @relation(fields: [accountId], references: [id])
+  machineId   String
+  machine     Machine  @relation(fields: [accountId, machineId], references: [accountId, id])
+  sessionId   String
+  session     Session  @relation(fields: [sessionId], references: [id])
+  data        String   @db.LongText // Encrypted data
+  dataVersion Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([accountId, machineId, sessionId])
+  @@index([accountId])
+  @@index([sessionId])
+  @@index([machineId])
+}
+
+//
+// Social Network - Relationships
+//
+
+enum RelationshipStatus {
+  none
+  requested
+  pending
+  friend
+  rejected
+}
+
+model UserRelationship {
+  fromUserId     String
+  fromUser       Account            @relation("RelationshipsFrom", fields: [fromUserId], references: [id], onDelete: Cascade)
+  toUserId       String
+  toUser         Account            @relation("RelationshipsTo", fields: [toUserId], references: [id], onDelete: Cascade)
+  status         RelationshipStatus @default(pending)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  acceptedAt     DateTime?
+  lastNotifiedAt DateTime?
+
+  @@id([fromUserId, toUserId])
+  @@index([toUserId, status])
+  @@index([fromUserId, status])
+}
+
+//
+// Feed
+//
+
+model UserFeedItem {
+  id        String   @id @default(cuid())
+  userId    String
+  user      Account  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  counter   BigInt
+  repeatKey String?
+  /// [FeedBody]
+  body      Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, counter])
+  @@unique([userId, repeatKey])
+  @@index([userId, counter(sort: Desc)])
+}
+
+//
+// Key-Value Storage
+//
+
+model UserKVStore {
+  id        String   @id @default(cuid())
+  accountId String
+  account   Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  key       String // Unencrypted for indexing
+  value     Bytes?   @db.LongBlob // Encrypted value, null when "deleted"
+  version   Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([accountId, key])
+  @@index([accountId])
+}
+
+//
+// Voice Conversations — tracks ElevenLabs conversations per user for rate limiting
+//
+
+model VoiceConversation {
+  id                       String   @id @default(cuid())
+  accountId                String
+  account                  Account  @relation(fields: [accountId], references: [id])
+  elevenLabsConversationId String   @unique
+  durationSecs             Int? // Filled in lazily from ElevenLabs API
+  createdAt                DateTime @default(now())
+
+  @@index([accountId, createdAt(sort: Desc)])
+}
+
+model LmcLogin {
+  hash      String   @id @db.Char(64)
+  accountId String
+  account   Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  kind      String   @db.VarChar(16)
+  extras    Json?
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+
+  @@index([accountId])
+  @@index([expiresAt])
+}
+
+// DingTalk sign-in (off by default). One binding per account and per DingTalk
+// identity; `offboardedAt` marks an account the membership check suspended.
+model LmcDingtalkBinding {
+  accountId     String    @id
+  account       Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  corpId        String    @db.VarChar(64)
+  unionId       String    @unique @db.VarChar(128)
+  userId        String    @db.VarChar(128)
+  boundById     String
+  createdAt     DateTime  @default(now())
+  lastCheckedAt DateTime?
+  offboardedAt  DateTime?
+  // Organisation structure synced from DingTalk (all nullable: filled on sign-in, bind and membership sync).
+  deptIds         Json?
+  primaryDeptId   String?   @db.VarChar(64)
+  topDeptId       String?   @db.VarChar(64)
+  topDeptName     String?   @db.VarChar(128)
+  leafDeptId      String?   @db.VarChar(64)
+  leafDeptName    String?   @db.VarChar(128)
+  deptPath        String?   @db.VarChar(512)
+  // string[] ordered leaf -> top, without the organisation root "1".
+  deptAncestorIds Json?
+  deptSyncedAt    DateTime?
+
+  @@unique([corpId, userId])
+}
+
+// DingTalk departments seen while syncing members (names and parent links only).
+model LmcDingtalkDepartment {
+  corpId    String   @db.VarChar(64)
+  deptId    String   @db.VarChar(64)
+  name      String   @db.VarChar(128)
+  parentId  String?  @db.VarChar(64)
+  updatedAt DateTime @updatedAt
+
+  @@id([corpId, deptId])
+  @@index([corpId, parentId])
+}
+
+// One-time OAuth state, bound to the starting browser by a nonce cookie.
+model LmcDingtalkLoginState {
+  stateHash  String    @id @db.Char(64)
+  nonceHash  String    @db.Char(64)
+  purpose    String    @db.VarChar(16)
+  accountId  String?
+  loginHash  String?   @db.Char(64)
+  returnPath String    @db.VarChar(512)
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([expiresAt])
+}
+
+// Generic OIDC / OAuth2 SSO sign-in (off by default).
+// One binding per account and per (issuer, subject) pair.
+model LmcOidcBinding {
+  accountId         String    @id
+  account           Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  issuer            String    @db.VarChar(255)
+  subject           String    @db.VarChar(255)
+  preferredUsername String?   @db.VarChar(128)
+  displayName       String?   @db.VarChar(128)
+  boundById         String
+  createdAt         DateTime  @default(now())
+  lastLoginAt       DateTime?
+
+  @@unique([issuer, subject])
+}
+
+// One-time OIDC OAuth2 state + PKCE S256 verifier, bound to the starting browser by a nonce cookie.
+model LmcOidcLoginState {
+  stateHash    String    @id @db.Char(64)
+  nonceHash    String    @db.Char(64)
+  oidcNonce    String    @db.VarChar(128)
+  codeVerifier String    @db.VarChar(128)
+  purpose      String    @db.VarChar(16)
+  accountId    String?
+  loginHash    String?   @db.Char(64)
+  returnPath   String    @db.VarChar(512)
+  expiresAt    DateTime
+  consumedAt   DateTime?
+  createdAt    DateTime  @default(now())
+
+  @@index([expiresAt])
+}

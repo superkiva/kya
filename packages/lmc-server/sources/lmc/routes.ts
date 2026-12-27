@@ -1,0 +1,1781 @@
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { z } from 'zod';
+import { db } from '@/storage/db';
+import { getPublicUrl } from '@/storage/files';
+import { lmcAuth, authRevocations } from './auth';
+import {
+    getFirstRunSetupStatus,
+    markFirstRunSetupCompleted,
+    verifyFirstRunSetupToken,
+} from './firstRunSetup';
+import { registerLmcIdentityRoute } from './identityRoute';
+import { registerInternalIdentityRoutes } from './internalIdentityRoute';
+import { isPendingApprovalBlocked } from './access/pendingApproval';
+import { registerHostPoolPeersRoute } from './hostPoolPeers';
+import { readSessionCookies, resolveSessionCookieCredentials } from './sessionCookies';
+import { registerAccountRoutes } from './access/routes';
+import { accountsService } from './access/accounts';
+import { registerResourceRoutes } from './access/resourceRoutes';
+import { registerCommandRoutes } from './access/commandRoutes';
+import { buildMemberCloudNodeLabelMap, createAndDispatchSharedWorkerRun, filterListableSharedMachineIds, registerDeviceRunRoutes, resolveClusterMachineEngines, resumeSharedWorkerRun } from './access/deviceRuns';
+import { collectRegisteredAgentHostTargets, resolveAllowedPersonalPrivateIps } from './access/forbiddenAgentHosts';
+import { clusterStore } from './access/clusterStore';
+import { resolveAccountClusterPoolAccess } from './access/clusterPools';
+import { registerClusterRoutes } from './access/clusterRoutes';
+import { registerBrowserCookieRoutes } from './access/browserCookieRoutes';
+import { multiAccountEnabled, resourcesService } from './access/resources';
+import { notifyAccountAccessChanged } from './access/sessionNotifications';
+import { memberPolicyStore } from './access/memberPolicies';
+import { isUserActive } from '@/app/push/focusTracker';
+import { setSessionDingtalkNotifier, type SessionDingtalkNotifier } from '@/app/push/pushDispatch';
+import { prismaWebPushRepo } from '@/app/push/webPushRepo';
+import { deliverWebPush } from '@/app/push/webPushSend';
+import { loadAccountAudienceContext } from './marketplace/audienceContext';
+import { registerMarketplaceRoutes } from './marketplace/routes';
+import { registerLeaderboardRoutes } from './leaderboard/routes';
+import { registerHonorRoutes } from './honors/routes';
+import { createLeaderboardUsageBucketLoader, setLeaderboardUsageCacheInvalidator } from './leaderboard/usageBucketLoader';
+import { registerFeedbackRoutes } from './feedback/routes';
+import { registerMissionRoutes } from './missions/routes';
+import { registerVoiceRoutes } from './voice/routes';
+import { registerNotificationRoutes } from './notifications/routes';
+import {
+    notifyCommunityPostFeatured,
+    notifyCommunityPostReply,
+    notifyFeedbackProgress,
+    notifyMarketplaceComment,
+    notifyMarketplacePendingReview,
+    notifyMarketplaceReviewOutcome,
+    notifyMissionApprovalRequired,
+    notifyNewProductFeedback,
+    notifyPendingMemberApproval,
+    notifySessionEventDingtalk,
+    notifySpecialMedalGranted,
+    notifyWorkshopReviewed,
+    notifyWorkshopRoyaltyEarned,
+    notifyWorkshopSubmitted,
+    type NotificationRecipient,
+    type UnifiedNotifierDeps,
+} from './notifications/service';
+import { AccessError, canExecuteMachine, canExecuteMachineEngine } from './access/policy';
+import { hasOnlineMachineRpc, ownerMachineRpcTarget, sharedMachineTarget } from './access/execution';
+import { decryptResourceJson, encryptResourceJson } from './access/resourceCrypto';
+import { registerHostNetworkRoutes } from './hostNetworkRoutes';
+import { registerTrafficEgressRoutes } from './access/trafficEgressRoutes';
+import { registerMigrationBundleRoutes } from './access/migrationBundleRoutes';
+import { frameExternalWebhookPrompt, registerBotTriggerRoutes, WEBHOOK_DISPATCH_PERMISSION_MODE } from './botTriggerRoutes';
+import {
+    pickTargetMachineFromMatches,
+    registerOrchestrationSpawnRoutes,
+    type ResolvedTargetMachine,
+} from './orchestrationSpawnRoutes';
+import type { Prisma } from '@/generated/client';
+import { createDingtalkClient, type DingtalkCredentials, type DingtalkClient, type FetchLike } from './access/dingtalk/client';
+import { dingtalkConfigView, rememberDingtalkAllowedGroupName, resolveDingtalkRuntime, updateDingtalkConfig } from './access/dingtalk/config';
+import { prismaDingtalkRepo } from './access/dingtalk/repo';
+import { createDingtalkService } from './access/dingtalk/service';
+import { dingtalkLoginOptions, registerDingtalkRoutes } from './access/dingtalk/routes';
+import { createDingtalkBotBridge } from './access/dingtalk/botBridge';
+import { sendProactiveDmMarkdown } from './access/dingtalk/botReply';
+import { getActiveBotTurnChannel } from './access/dingtalk/botTurnAttribution';
+import { createDingtalkBotBackend } from './access/dingtalk/botBackend';
+import { onBeforeShutdown, onShutdown } from '@/utils/shutdown';
+import { createDepartmentSyncCache, listKnownDepartments, prismaDepartmentStore, resolveAccountDepartments, resolveDepartmentFromDeptIds, syncAllDingtalkDepartments, syncMemberDepartment, type AccountDepartmentInfo } from './access/dingtalk/departments';
+import { createPersonalBotManager, installPersonalBotManager, personalBotStore, uninstallPersonalBotManager } from './access/dingtalk/personalBots';
+import { resolveDingtalkBotAccess } from './access/memberPolicies';
+import type { AccountRole } from './access/policy';
+import { createOidcClient, type OidcClient, type FetchLike as OidcFetchLike } from './access/oidc/client';
+import { oidcConfigView, resolveOidcRuntime, updateOidcConfig, type OidcCredentials } from './access/oidc/config';
+import { prismaOidcRepo } from './access/oidc/repo';
+import { createOidcService } from './access/oidc/service';
+import { registerOidcRoutes } from './access/oidc/routes';
+
+const digest = (s:string)=>createHash('sha256').update(s).digest('hex');
+function safeHexEqual(a: string, b: string): boolean {
+    if (a.length !== b.length || a.length === 0) return false;
+    return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+const LOGIN_WINDOW_MS = 15 * 60_000;
+const LOGIN_IP_ATTEMPTS = 120;
+const LOGIN_ACCOUNT_ATTEMPTS_PER_IP = 20;
+const LOGIN_ACCOUNT_ATTEMPTS_GLOBAL = 100;
+const PAIRING_RATE_WINDOW_MS = 5 * 60_000;
+const PAIRING_REQUESTS_PER_IP = 200;
+const PAIRING_POLLS_PER_IP = 3_600;
+function checkRateBucket(
+    map: Map<string, { count: number; until: number }>,
+    key: string,
+    maxAttempts: number,
+    windowMs: number,
+    maxBuckets = 10_000,
+): boolean {
+    const now = Date.now();
+    if (map.size > 1000) {
+        for (const [k, v] of map) if (v.until <= now) map.delete(k);
+    }
+    const existing = map.get(key);
+    const bucket = existing && existing.until > now
+        ? existing
+        : { count: 0, until: now + windowMs };
+    if (bucket.count >= maxAttempts) return false;
+    if (!map.has(key) && map.size >= maxBuckets) {
+        // Evict oldest bucket instead of globally locking out legitimate users.
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+    }
+    bucket.count += 1;
+    map.delete(key);
+    map.set(key, bucket);
+    return true;
+}
+const keySchema=z.string().regex(/^[A-Za-z0-9+/]{43}=$/);
+const requestSchema=z.object({publicKey:keySchema,pollSecret:z.string().regex(/^[A-Za-z0-9_-]{43}$/),supportsV2:z.boolean().optional()});
+const cookieTokens=(request:FastifyRequest)=>readSessionCookies(request.headers.cookie);
+const bearer=(request:FastifyRequest)=>request.headers.authorization?.replace(/^Bearer /,'')||'';
+const expired=(date:Date)=>date.getTime()<Date.now()-10*60_000;
+
+export function lmcAuthRoutes(app:FastifyInstance<any, any, any, any>) {
+    const origin=new URL(process.env.LMC_PUBLIC_ORIGIN||'http://127.0.0.1:4193').origin;
+    // Shared DingTalk API client cache — hoisted so both DingTalk routes and unified proactive notifiers reuse it.
+    let dingtalkClient: { key: string; client: DingtalkClient } | null = null;
+    const dingtalkClientFor = (credentials: DingtalkCredentials) => {
+        const key = digest(`${credentials.appKey}\u0000${credentials.appSecret}\u0000${credentials.corpId}`);
+        if (dingtalkClient?.key !== key) dingtalkClient = { key, client: createDingtalkClient({ credentials, fetch: fetch as unknown as FetchLike }) };
+        return dingtalkClient.client;
+    };
+
+    const personalBotAccess = async (accountId: string) => {
+        const account = await db.account.findUnique({ where: { id: accountId }, select: { role: true, enabled: true } });
+        if (!account) return null;
+        const role = (multiAccountEnabled() ? account.role : 'admin') as AccountRole;
+        return {
+            role,
+            enabled: account.enabled,
+            approvalPending: role !== 'admin' && memberPolicyStore.isApprovalPending(accountId),
+            personalBot: resolveDingtalkBotAccess(role, memberPolicyStore.getDingtalkBotAccess(accountId)).personalBot,
+        };
+    };
+    const personalBotClients = new Map<string, { key: string; client: DingtalkClient }>();
+    const personalBotAppTokenFor = (credentials: { appKey: string; appSecret: string; corpId: string }) => {
+        const key = digest(`${credentials.appKey}\u0000${credentials.appSecret}`);
+        let entry = personalBotClients.get(credentials.appKey);
+        if (entry?.key !== key) {
+            entry = { key, client: createDingtalkClient({ credentials, fetch: fetch as unknown as FetchLike }) };
+            if (personalBotClients.size >= 500) personalBotClients.clear();
+            personalBotClients.set(credentials.appKey, entry);
+        }
+        return entry.client.getAppToken();
+    };
+    const resolvePersonalBotCredentialsForAccount = async (accountId: string): Promise<DingtalkCredentials | null> => {
+        const access = await personalBotAccess(accountId).catch(() => null);
+        if (!access?.enabled || access.approvalPending || !access.personalBot) return null;
+        const runtime = personalBotStore.runtime(accountId, true);
+        return runtime.botActive && runtime.credentials ? runtime.credentials : null;
+    };
+
+    const hydrateNotificationRecipients = async (
+        rows: Array<{ id: string; role: string }>,
+        dtCorpId: string | null,
+    ): Promise<NotificationRecipient[]> => {
+        const multi = multiAccountEnabled();
+        if (rows.length === 0) return [];
+        const ids = rows.map((r) => r.id);
+        let userByAccount = new Map<string, string>();
+        if (dtCorpId) {
+            const bindings = await db.lmcDingtalkBinding.findMany({
+                where: { accountId: { in: ids }, corpId: dtCorpId, offboardedAt: null },
+                select: { accountId: true, userId: true },
+            });
+            userByAccount = new Map(bindings.map((b) => [b.accountId, b.userId]));
+        } else {
+            // Fallback when the company robot is off: match bindings only for accounts with an active personal robot.
+            const bindings = await db.lmcDingtalkBinding.findMany({
+                where: { accountId: { in: ids }, offboardedAt: null },
+                select: { accountId: true, corpId: true, userId: true },
+            });
+            const resolved = await Promise.all(bindings.map(async (b) => {
+                const creds = await resolvePersonalBotCredentialsForAccount(b.accountId);
+                if (!creds) return null;
+                if (creds.corpId && b.corpId !== creds.corpId) return null;
+                return [b.accountId, b.userId] as const;
+            }));
+            for (const entry of resolved) {
+                if (entry) userByAccount.set(entry[0], entry[1]);
+            }
+        }
+        return rows.map((r) => ({
+            accountId: r.id,
+            role: (multi ? r.role : 'admin') as AccountRole,
+            dingtalkUserId: userByAccount.get(r.id) ?? null,
+        }));
+    };
+
+    const logDingtalkDmFailure = (scope: string, detail: { stage: 'token' | 'http' | 'network'; status?: number; code?: string }) => {
+        const parts = [`stage=${detail.stage}`];
+        if (detail.status !== undefined) parts.push(`status=${detail.status}`);
+        if (detail.code) parts.push(`code=${detail.code}`);
+        console.warn(`[lmc-notifications] DingTalk proactive DM failed (${scope}): ${parts.join(' ')}`);
+    };
+
+    const createUnifiedNotifierDeps = (): UnifiedNotifierDeps => {
+        const runtime = resolveDingtalkRuntime();
+        const dtCredentials = runtime.botActive && runtime.credentials ? runtime.credentials : null;
+        return {
+            origin,
+            deliverWebPush: (accountId, message) => deliverWebPush(prismaWebPushRepo, accountId, message),
+            notifyRealtime: (accountIds) => notifyAccountAccessChanged(accountIds),
+            isUserActive,
+            log: (message) => console.warn(`[lmc-notifications] ${message}`),
+            loadRecipient: async (accountId) => {
+                const acct = await db.account.findUnique({
+                    where: { id: accountId },
+                    select: { id: true, role: true, enabled: true },
+                });
+                if (!acct || !acct.enabled) return null;
+                if (multiAccountEnabled() && acct.role !== 'admin' && memberPolicyStore.isApprovalPending(acct.id)) {
+                    return null;
+                }
+                const list = await hydrateNotificationRecipients([acct], dtCredentials?.corpId ?? null);
+                return list[0] ?? null;
+            },
+            listAdmins: async () => {
+                const rows = multiAccountEnabled()
+                    ? await db.account.findMany({ where: { enabled: true, role: 'admin' }, select: { id: true, role: true }, take: 50 })
+                    : await db.account.findMany({ where: { enabled: true }, select: { id: true, role: true }, take: 10 });
+                return hydrateNotificationRecipients(rows, dtCredentials?.corpId ?? null);
+            },
+            listManagers: async () => {
+                const rows = multiAccountEnabled()
+                    ? (await db.account.findMany({
+                        where: { enabled: true, role: { in: ['admin', 'co_admin'] } },
+                        select: { id: true, role: true },
+                        take: 50,
+                    })).filter((r) => r.role === 'admin' || !memberPolicyStore.isApprovalPending(r.id))
+                    : await db.account.findMany({ where: { enabled: true }, select: { id: true, role: true }, take: 10 });
+                return hydrateNotificationRecipients(rows, dtCredentials?.corpId ?? null);
+            },
+            deliverDingtalkDm: async (input) => {
+                if (dtCredentials) {
+                    return sendProactiveDmMarkdown(
+                        {
+                            fetch: fetch as unknown as FetchLike,
+                            getAppToken: () => dingtalkClientFor(dtCredentials).getAppToken(),
+                            onFailure: (detail) => logDingtalkDmFailure('company-bot', detail),
+                        },
+                        {
+                            robotCode: dtCredentials.appKey,
+                            userId: input.userId,
+                            title: input.title,
+                            text: input.text,
+                        },
+                    );
+                }
+                if (!input.accountId) return false;
+                const personalCreds = await resolvePersonalBotCredentialsForAccount(input.accountId);
+                if (!personalCreds) return false;
+                return sendProactiveDmMarkdown(
+                    {
+                        fetch: fetch as unknown as FetchLike,
+                        getAppToken: () => personalBotAppTokenFor(personalCreds),
+                        onFailure: (detail) => logDingtalkDmFailure('personal-bot', detail),
+                    },
+                    {
+                        robotCode: personalCreds.appKey,
+                        userId: input.userId,
+                        title: input.title,
+                        text: input.text,
+                    },
+                );
+            },
+        };
+    };
+
+    const notifyAdminsOfPendingMember = async (
+        source: 'dingtalk' | 'oidc' = 'dingtalk',
+        pendingAccountId?: string,
+    ): Promise<void> => {
+        try {
+            const displayName = pendingAccountId ? (memberPolicyStore.getAdminNote(pendingAccountId)?.trim() || null) : null;
+            const department = pendingAccountId
+                ? ((await resolveAccountDepartments([pendingAccountId]).catch(() => null))?.get(pendingAccountId)?.topDeptName ?? null)
+                : null;
+            await notifyPendingMemberApproval(createUnifiedNotifierDeps(), { source, displayName, department });
+        } catch {
+            // Notification only; the pending account itself is already safely gated.
+        }
+    };
+
+    const sessionDingtalkNotifier: SessionDingtalkNotifier = async (input) => {
+        if (getActiveBotTurnChannel(input.sessionId) !== null) {
+            return { sent: false, reason: 'dingtalk_origin_skipped' };
+        }
+        return notifySessionEventDingtalk(createUnifiedNotifierDeps(), input);
+    };
+    setSessionDingtalkNotifier(sessionDingtalkNotifier);
+    app.addHook('onClose', async () => {
+        setSessionDingtalkNotifier(null, sessionDingtalkNotifier);
+    });
+
+    registerNotificationRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccountRole: async (userId: string) => {
+            const acct = await db.account.findUnique({ where: { id: userId }, select: { id: true, role: true, enabled: true } });
+            if (!acct) return null;
+            return { id: acct.id, role: multiAccountEnabled() ? acct.role : 'admin', enabled: acct.enabled };
+        },
+        resolveDingtalkStatus: async (accountId: string) => {
+            const runtime = resolveDingtalkRuntime();
+            const dtCredentials = runtime.botActive && runtime.credentials ? runtime.credentials : null;
+            const effectiveCreds = dtCredentials ?? await resolvePersonalBotCredentialsForAccount(accountId);
+            const binding = await db.lmcDingtalkBinding.findUnique({
+                where: { accountId },
+                select: { corpId: true, userId: true, offboardedAt: true },
+            });
+            const validBinding = Boolean(
+                binding
+                && !binding.offboardedAt
+                && binding.userId
+                && (!effectiveCreds?.corpId || binding.corpId === effectiveCreds.corpId),
+            );
+            return {
+                botActive: Boolean(effectiveCreds),
+                bound: validBinding,
+                userId: validBinding ? binding!.userId : null,
+            };
+        },
+        sendDingtalkTestDm: async (input) => {
+            const runtime = resolveDingtalkRuntime();
+            const dtCredentials = runtime.botActive && runtime.credentials ? runtime.credentials : null;
+            if (dtCredentials) {
+                return sendProactiveDmMarkdown(
+                    {
+                        fetch: fetch as unknown as FetchLike,
+                        getAppToken: () => dingtalkClientFor(dtCredentials).getAppToken(),
+                        onFailure: (detail) => logDingtalkDmFailure('test-company-bot', detail),
+                    },
+                    {
+                        robotCode: dtCredentials.appKey,
+                        userId: input.userId,
+                        title: input.title,
+                        text: input.text,
+                    },
+                );
+            }
+            if (!input.accountId) return false;
+            const personalCreds = await resolvePersonalBotCredentialsForAccount(input.accountId);
+            if (!personalCreds) return false;
+            return sendProactiveDmMarkdown(
+                {
+                    fetch: fetch as unknown as FetchLike,
+                    getAppToken: () => personalBotAppTokenFor(personalCreds),
+                    onFailure: (detail) => logDingtalkDmFailure('test-personal-bot', detail),
+                },
+                {
+                    robotCode: personalCreds.appKey,
+                    userId: input.userId,
+                    title: input.title,
+                    text: input.text,
+                },
+            );
+        },
+    });
+    const accessDeps = { enabled: multiAccountEnabled, origin, verifyToken: (token: string) => lmcAuth.verifyToken(token) };
+    // Evaluated per request; `dingtalk` and `oidc` are created further down in this function.
+    registerAccountRoutes(app, {
+        ...accessDeps,
+        accounts: accountsService,
+        extraCapabilities: (): Record<string, true> => ({
+            ...(dingtalk.active() ? { dingtalkLogin: true as const } : {}),
+            ...(oidc.active() ? { oidcLogin: true as const } : {}),
+        }),
+    });
+    registerResourceRoutes(app, { ...accessDeps, resources: resourcesService });
+    registerCommandRoutes(app, accessDeps);
+    registerDeviceRunRoutes(app, accessDeps);
+    registerClusterRoutes(app, accessDeps);
+    registerBrowserCookieRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccount: async (userId: string) => {
+            const acct = await db.account.findUnique({ where: { id: userId }, select: { id: true, role: true, enabled: true } });
+            if (!acct) return null;
+            return {
+                id: acct.id,
+                role: multiAccountEnabled() ? acct.role : 'admin',
+                enabled: acct.enabled,
+            };
+        },
+    });
+    registerMissionRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccount: async (userId: string) => {
+            const acct = await db.account.findUnique({ where: { id: userId }, select: { id: true, role: true, enabled: true } });
+            if (!acct) return null;
+            return {
+                id: acct.id,
+                role: multiAccountEnabled() ? acct.role : 'admin',
+                enabled: acct.enabled,
+            };
+        },
+        verifySessionOwnership: async (accountId: string, sessionId: string) => {
+            const row = await db.session.findFirst({ where: { id: sessionId, accountId }, select: { id: true } });
+            return Boolean(row);
+        },
+        resolveSessionBinding: async (accountId: string, sessionId: string) => {
+            const row = await db.session.findFirst({
+                where: { id: sessionId, accountId },
+                select: { id: true, metadata: true, dataEncryptionKey: true },
+            });
+            if (!row) return null;
+            let meta: Record<string, unknown> | null = null;
+            let metadataUnreadable = false;
+            try {
+                if (row.dataEncryptionKey) {
+                    meta = await db.$transaction((tx) =>
+                        lmcAuth.withResourceKey(
+                            tx,
+                            { accountId, ownerKey: row.dataEncryptionKey!, keyMode: 'sealed' },
+                            (key) => decryptResourceJson(key, row.metadata),
+                        ),
+                    ) as Record<string, unknown> | null;
+                    if (!meta || typeof meta !== 'object') metadataUnreadable = true;
+                } else if (typeof row.metadata === 'string' && row.metadata.trim()) {
+                    if (row.metadata.trim().startsWith('{')) {
+                        meta = JSON.parse(row.metadata) as Record<string, unknown>;
+                    } else {
+                        metadataUnreadable = true;
+                    }
+                }
+            } catch {
+                meta = null;
+                metadataUnreadable = true;
+            }
+            if (metadataUnreadable) {
+                return { sessionId: row.id, metadataUnreadable: true };
+            }
+            const rawFlavor = typeof meta?.flavor === 'string' ? meta.flavor.trim().toLowerCase() : '';
+            const engine: 'claude' | 'codex' | 'agy' | undefined =
+                rawFlavor === 'agy' || rawFlavor === 'antigravity' || rawFlavor === 'gemini'
+                    ? 'agy'
+                    : rawFlavor === 'claude' || rawFlavor === 'claude-code'
+                        ? 'claude'
+                        : rawFlavor === 'codex'
+                            ? 'codex'
+                            : undefined;
+            const rawModel = typeof meta?.modelMode === 'string' ? meta.modelMode.trim() : '';
+            const rawMachineId = typeof meta?.machineId === 'string' ? meta.machineId.trim() : '';
+            const rawPath = typeof meta?.path === 'string' ? meta.path.trim() : '';
+            const orch = meta?.orchestration as { role?: unknown } | undefined;
+            const dtBot = meta?.dingtalkBot as { mode?: unknown } | undefined;
+            return {
+                sessionId: row.id,
+                ...(engine ? { engine } : {}),
+                ...(rawModel && rawModel !== 'default' ? { model: rawModel.slice(0, 128) } : {}),
+                ...(rawMachineId ? { machineId: rawMachineId.slice(0, 128) } : {}),
+                ...(rawPath && rawPath.length <= 512 ? { path: rawPath } : {}),
+                isWorker: orch?.role === 'worker',
+                isGroupBot: dtBot?.mode === 'group',
+            };
+        },
+        onApprovalParked: async ({ accountId, mission }) => {
+            const pending = mission.pendingApproval;
+            if (!pending) return;
+            await notifyMissionApprovalRequired(createUnifiedNotifierDeps(), {
+                accountId,
+                missionId: mission.id,
+                missionTitle: mission.title,
+                approvalId: pending.approvalId,
+                toolName: pending.toolName,
+                displaySummary: pending.displaySummary,
+                reason: pending.reason,
+                sessionId: mission.sessionId ?? null,
+            });
+        },
+    });
+    registerVoiceRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccount: async (userId: string) => {
+            const acct = await db.account.findUnique({ where: { id: userId }, select: { id: true, role: true, enabled: true } });
+            if (!acct) return null;
+            return {
+                id: acct.id,
+                role: multiAccountEnabled() ? acct.role : 'admin',
+                enabled: acct.enabled,
+            };
+        },
+    });
+    registerMarketplaceRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccountRole: async (userId: string) => {
+            const acct = await db.account.findUnique({ where: { id: userId }, select: { id: true, role: true, enabled: true } });
+            if (!acct) return null;
+            return {
+                id: acct.id,
+                role: multiAccountEnabled() ? acct.role : 'admin',
+                enabled: acct.enabled,
+            };
+        },
+        loadAccountIdentity: async (userId: string) => {
+            const [acct, dtBinding] = await Promise.all([
+                db.account.findUnique({ where: { id: userId }, select: { id: true, username: true, role: true } }),
+                db.lmcDingtalkBinding.findUnique({
+                    where: { accountId: userId },
+                    select: {
+                        corpId: true,
+                        unionId: true,
+                        userId: true,
+                        lastCheckedAt: true,
+                        offboardedAt: true,
+                        deptIds: true,
+                        primaryDeptId: true,
+                        topDeptId: true,
+                        topDeptName: true,
+                        deptPath: true,
+                        deptAncestorIds: true,
+                    },
+                }),
+            ]);
+            if (!acct) return null;
+            const adminNote = memberPolicyStore.getAdminNote(userId);
+            const deptOverridden = Boolean(memberPolicyStore.listDepartmentOverrideIds([userId])[userId]);
+            const rawDeptIds = Array.isArray(dtBinding?.deptIds)
+                ? (dtBinding.deptIds as Array<string | number>)
+                : [];
+            const rawAncestorIds = Array.isArray(dtBinding?.deptAncestorIds)
+                ? (dtBinding.deptAncestorIds as Array<string | number>)
+                : [];
+            return {
+                accountId: acct.id,
+                username: acct.username ?? null,
+                displayName: adminNote?.trim() || acct.username?.trim() || null,
+                role: multiAccountEnabled() ? acct.role : 'admin',
+                corpId: dtBinding?.corpId ?? null,
+                unionId: dtBinding?.unionId ?? null,
+                dingtalkUserId: dtBinding?.userId ?? null,
+                dingtalkOffboarded: dtBinding ? dtBinding.offboardedAt !== null : false,
+                dingtalkCheckedAt: dtBinding?.lastCheckedAt ? Math.floor(dtBinding.lastCheckedAt.getTime() / 1000) : null,
+                deptIds: rawDeptIds,
+                primaryDeptId: dtBinding?.primaryDeptId ?? null,
+                topDeptId: dtBinding?.topDeptId ?? null,
+                topDeptName: dtBinding?.topDeptName ?? null,
+                deptPath: dtBinding?.deptPath ?? null,
+                deptAncestorIds: rawAncestorIds,
+                deptOverridden,
+            };
+        },
+        loadAuthorProfile: async (userId: string) => {
+            const acct = await db.account.findUnique({ where: { id: userId }, select: { id: true, username: true } });
+            if (!acct) return null;
+            const department = (await resolveAccountDepartments([acct.id]).catch(() => null))?.get(acct.id) ?? null;
+            return {
+                name: memberPolicyStore.getAdminNote(acct.id)?.trim() || acct.username?.trim() || '',
+                ...(department ? { department: department.topDeptName } : {}),
+            };
+        },
+        loadAccountAudienceContext,
+        resolveAllowedPersonalPrivateIps: async (userId: string) => {
+            const forbidden = await collectRegisteredAgentHostTargets(userId);
+            return resolveAllowedPersonalPrivateIps(userId, forbidden);
+        },
+        listAudienceOptions: async () => {
+            const [rows, knownDepts, bindings] = await Promise.all([
+                db.account.findMany({
+                    select: { id: true, username: true, role: true, enabled: true, createdAt: true },
+                    orderBy: { createdAt: 'asc' },
+                }),
+                prismaDepartmentStore().listDepartments().catch(() => []),
+                db.lmcDingtalkBinding.findMany({
+                    select: {
+                        accountId: true,
+                        corpId: true,
+                        deptIds: true,
+                        primaryDeptId: true,
+                        topDeptId: true,
+                        leafDeptId: true,
+                        deptAncestorIds: true,
+                    },
+                    take: 5000,
+                }),
+            ]);
+            const resolvedMap = await resolveAccountDepartments(rows.map((r) => r.id)).catch(() => new Map());
+            const bindingByAccount = new Map(bindings.map((b) => [b.accountId, b]));
+            const parentByKey = new Map<string, string | null>();
+            const parentById = new Map<string, string | null>();
+            for (const d of knownDepts) {
+                parentByKey.set(`${d.corpId}:${d.deptId}`, d.parentId);
+                if (!parentById.has(d.deptId)) parentById.set(d.deptId, d.parentId);
+            }
+            const multi = multiAccountEnabled();
+            const deptMemberCounts = new Map<string, number>();
+            const members = rows.map((acct) => {
+                const resolved = resolvedMap.get(acct.id) ?? null;
+                const dt = bindingByAccount.get(acct.id) ?? null;
+                const deptSet = new Set<string>();
+                const addWithAncestors = (rawId: unknown) => {
+                    const start = typeof rawId === 'number' && Number.isFinite(rawId)
+                        ? String(Math.trunc(rawId))
+                        : typeof rawId === 'string'
+                            ? rawId.trim()
+                            : '';
+                    let cur: string | null = start;
+                    let guard = 0;
+                    while (cur && cur !== '1' && guard < 32) {
+                        if (deptSet.has(cur)) break;
+                        deptSet.add(cur);
+                        const nextParent: string | null = (dt?.corpId ? parentByKey.get(`${dt.corpId}:${cur}`) : undefined)
+                            ?? parentById.get(cur)
+                            ?? null;
+                        cur = nextParent;
+                        guard += 1;
+                    }
+                };
+                if (resolved?.overridden) {
+                    resolved.ancestorIds.forEach(addWithAncestors);
+                    addWithAncestors(resolved.primaryDeptId);
+                    addWithAncestors(resolved.topDeptId);
+                    addWithAncestors(resolved.leafDeptId);
+                } else {
+                    if (resolved) {
+                        resolved.ancestorIds.forEach(addWithAncestors);
+                        addWithAncestors(resolved.primaryDeptId);
+                        addWithAncestors(resolved.topDeptId);
+                        addWithAncestors(resolved.leafDeptId);
+                    }
+                    if (dt) {
+                        if (Array.isArray(dt.deptIds)) dt.deptIds.forEach(addWithAncestors);
+                        if (Array.isArray(dt.deptAncestorIds)) dt.deptAncestorIds.forEach(addWithAncestors);
+                        addWithAncestors(dt.primaryDeptId);
+                        addWithAncestors(dt.topDeptId);
+                        addWithAncestors(dt.leafDeptId);
+                    }
+                }
+                const deptIds = [...deptSet];
+                if (acct.enabled) {
+                    for (const d of deptIds) {
+                        deptMemberCounts.set(d, (deptMemberCounts.get(d) ?? 0) + 1);
+                    }
+                }
+                const adminNote = memberPolicyStore.getAdminNote(acct.id)?.trim();
+                return {
+                    id: acct.id,
+                    username: acct.username ?? null,
+                    displayName: adminNote || acct.username?.trim() || acct.id,
+                    role: (multi ? acct.role : 'admin') as AccountRole,
+                    enabled: acct.enabled,
+                    deptIds,
+                    deptPath: resolved?.deptPath ?? null,
+                    topDeptName: resolved?.topDeptName ?? null,
+                };
+            });
+            const departments = knownDepts
+                .filter((d) => d.deptId !== '1')
+                .map((d) => ({
+                    corpId: d.corpId,
+                    deptId: d.deptId,
+                    name: d.name,
+                    parentId: d.parentId === '1' ? null : d.parentId,
+                    memberCount: deptMemberCounts.get(d.deptId) ?? 0,
+                }));
+            return { departments, members };
+        },
+        listTeamAccounts: async () => {
+            const rows = await db.account.findMany({
+                select: { id: true, username: true, role: true, enabled: true, createdAt: true },
+                orderBy: { createdAt: 'asc' },
+            });
+            const multi = multiAccountEnabled();
+            return rows.map((acct) => ({
+                id: acct.id,
+                username: acct.username ?? null,
+                role: multi ? acct.role : 'admin',
+                enabled: acct.enabled,
+                createdAt: acct.createdAt.getTime(),
+            }));
+        },
+        onAdminMutation: async ({ actorId, targetAccountId, action, detail }) => {
+            if (multiAccountEnabled()) {
+                try {
+                    await db.lmcAccessAudit.create({
+                        data: {
+                            actorId,
+                            targetId: targetAccountId ?? 'marketplace',
+                            kind: 'account',
+                            action,
+                            after: (detail ?? {}) as unknown as Prisma.InputJsonValue,
+                        },
+                    });
+                } catch {
+                    // Best-effort audit record; never fail state persistence.
+                }
+                if (targetAccountId) {
+                    notifyAccountAccessChanged([actorId, targetAccountId]);
+                }
+            }
+        },
+        onCommunityPendingReview: async (input) => {
+            await notifyMarketplacePendingReview(createUnifiedNotifierDeps(), input);
+        },
+        onCommunityReviewed: async (input) => {
+            await notifyMarketplaceReviewOutcome(createUnifiedNotifierDeps(), input);
+        },
+        onCommentCreated: async (input) => {
+            await notifyMarketplaceComment(createUnifiedNotifierDeps(), input);
+        },
+    });
+    const leaderboardUsageLoader = createLeaderboardUsageBucketLoader({ db });
+    const allowWarmup = process.env.NODE_ENV !== 'test' && !process.env.VITEST;
+    let cancelPendingWarmup: (() => void) | null = null;
+    setLeaderboardUsageCacheInvalidator(() => {
+        leaderboardUsageLoader.invalidate();
+        if (allowWarmup) {
+            cancelPendingWarmup?.();
+            cancelPendingWarmup = leaderboardUsageLoader.scheduleWarmup(250);
+        }
+    });
+    if (allowWarmup) {
+        cancelPendingWarmup = leaderboardUsageLoader.scheduleWarmup(3_000);
+    }
+    const listTeamBoardMembers = async () => {
+        const rows = (await db.account.findMany({
+            where: { enabled: true },
+            select: { id: true, username: true, avatar: true, role: true },
+            orderBy: { createdAt: 'asc' },
+        })).filter((acct) => !memberPolicyStore.isApprovalPending(acct.id));
+        const departments = await resolveAccountDepartments(rows.map((acct) => acct.id)).catch(() => null);
+        return rows.map((acct) => {
+            const department = departments?.get(acct.id) ?? null;
+            return {
+                id: acct.id,
+                displayName: memberPolicyStore.getAdminNote(acct.id)?.trim() || acct.username?.trim() || acct.id.slice(0, 8),
+                avatarUrl: (() => { const avatarObj = acct.avatar && typeof acct.avatar === 'object' ? acct.avatar as { path?: unknown; url?: unknown } : null; return typeof avatarObj?.path === 'string' && avatarObj.path.trim() ? getPublicUrl(avatarObj.path.trim()) : typeof avatarObj?.url === 'string' && avatarObj.url.trim() ? avatarObj.url.trim() : null; })(),
+                department: department ? { topDeptId: department.topDeptId, topDeptName: department.topDeptName } : null,
+                role: multiAccountEnabled() ? acct.role : 'member',
+            };
+        });
+    };
+    const loadHonorAccountRole = async (userId: string) => {
+        const acct = await db.account.findUnique({ where: { id: userId }, select: { id: true, role: true, enabled: true } });
+        if (!acct) return null;
+        return { id: acct.id, role: multiAccountEnabled() ? acct.role : 'admin', enabled: acct.enabled };
+    };
+    const leaderboardHandle = registerLeaderboardRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccountRole: loadHonorAccountRole,
+        listMembers: listTeamBoardMembers,
+        loadUsageEvents: (window) => leaderboardUsageLoader.loadWindow(window),
+    });
+    registerHonorRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccountRole: loadHonorAccountRole,
+        listMembers: listTeamBoardMembers,
+        ensureSynced: () => leaderboardHandle.warmHonors(),
+        onMedalGranted: async (input) => {
+            await notifySpecialMedalGranted(createUnifiedNotifierDeps(), input);
+        },
+        onWorkshopSubmitted: async (input) => {
+            await notifyWorkshopSubmitted(createUnifiedNotifierDeps(), input);
+        },
+        onWorkshopReviewed: async (input) => {
+            await notifyWorkshopReviewed(createUnifiedNotifierDeps(), input);
+        },
+        onWorkshopRoyaltyEarned: async (input) => {
+            await notifyWorkshopRoyaltyEarned(createUnifiedNotifierDeps(), input);
+        },
+    });
+    const loadHostAccount = async (userId: string) => {
+        const acct = await db.account.findUnique({ where: { id: userId }, select: { id: true, role: true, enabled: true } });
+        if (!acct) return null;
+        return {
+            id: acct.id,
+            role: multiAccountEnabled() ? acct.role : 'admin',
+            enabled: acct.enabled,
+        };
+    };
+    const callMachineHostNetworkRpc = async (
+        actorUserId: string,
+        machineId: string,
+        payload: Record<string, unknown>,
+        timeoutMs = 20_000,
+    ) => {
+        const machine = await db.machine.findUnique({ where: { id: machineId } });
+        if (!machine) {
+            throw new AccessError(404, 'machine_not_found', '找不到该宿主机');
+        }
+        if (!machine.dataEncryptionKey) {
+            throw new AccessError(409, 'legacy_machine', '该宿主机密钥版本较旧，请升级 Agent 并重新配对');
+        }
+        let target;
+        try {
+            target = await sharedMachineTarget(machine.accountId, machineId);
+        } catch (error) {
+            if (error instanceof AccessError) {
+                throw new AccessError(
+                    503,
+                    'machine_offline',
+                    '宿主机当前离线或 Agent 未连接，可使用下方离线一键脚本配置',
+                );
+            }
+            throw error;
+        }
+        const params = await db.$transaction((tx) =>
+            lmcAuth.withResourceKey(
+                tx,
+                { accountId: machine.accountId, ownerKey: machine.dataEncryptionKey!, keyMode: 'sealed' },
+                (key) => encryptResourceJson(key, { ...payload, actorUserId }),
+            ),
+        );
+        let raw: unknown;
+        try {
+            raw = await target.timeout(timeoutMs).emitWithAck('rpc-request', {
+                method: `${machineId}:host-network-env`,
+                params,
+            });
+        } catch {
+            throw new AccessError(504, 'host_network_rpc_timeout', '宿主机响应超时，请确认设备在线后重试或使用离线脚本');
+        }
+        if (typeof raw !== 'string') {
+            throw new AccessError(
+                409,
+                'agent_upgrade_required',
+                '该宿主机 Agent 版本较旧，暂不支持在线风控体检与下发，请先升级 Agent 或使用离线脚本',
+            );
+        }
+        const response = (await db.$transaction((tx) =>
+            lmcAuth.withResourceKey(
+                tx,
+                { accountId: machine.accountId, ownerKey: machine.dataEncryptionKey!, keyMode: 'sealed' },
+                (key) => decryptResourceJson(key, raw),
+            ),
+        )) as Record<string, unknown> | null;
+        if (!response || typeof response !== 'object') {
+            throw new AccessError(502, 'host_network_rpc_invalid', '宿主机返回了无效的网络环境响应');
+        }
+        if (typeof response.error === 'string' && response.ok !== true) {
+            const isOldAgent =
+                response.error.includes('not found')
+                || response.error.includes('Unsupported')
+                || response.error.includes('RPC method not available');
+            throw new AccessError(
+                409,
+                isOldAgent ? 'agent_upgrade_required' : 'host_network_rpc_error',
+                isOldAgent
+                    ? '该宿主机 Agent 版本较旧，暂不支持在线风控体检与下发，请先升级 Agent 或使用离线脚本'
+                    : response.error,
+            );
+        }
+        return response;
+    };
+    registerHostNetworkRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccount: loadHostAccount,
+        callMachineHostNetworkRpc,
+        onAudit: async (actorId, action, detail) => {
+            try {
+                await db.lmcAccessAudit.create({
+                    data: {
+                        actorId,
+                        targetId: typeof detail?.machineId === 'string' ? detail.machineId : 'host-network',
+                        kind: typeof detail?.machineId === 'string' ? 'machine' : 'host_network',
+                        action,
+                        after: (detail ?? {}) as unknown as Prisma.InputJsonValue,
+                    },
+                });
+            } catch {
+                // Best-effort audit record; never fail host network operations.
+            }
+        },
+    });
+    registerTrafficEgressRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccount: loadHostAccount,
+        listAccessibleMachineIds: async (userId: string) => {
+            const [owned, policies] = await Promise.all([
+                db.machine.findMany({ where: { accountId: userId }, select: { id: true } }),
+                db.lmcResourcePolicy.findMany({
+                    where: { kind: 'machine' },
+                    select: {
+                        resourceId: true,
+                        grants: { where: { accountId: userId }, select: { actions: true } },
+                    },
+                }),
+            ]);
+            const ids = new Set<string>(owned.map((m) => m.id));
+            for (const pol of policies) {
+                if (pol.grants.some((g) => Array.isArray(g.actions) && (g.actions as string[]).includes('read'))) {
+                    ids.add(pol.resourceId);
+                }
+            }
+            return ids;
+        },
+        findMachine: async (machineId: string) =>
+            db.machine.findUnique({ where: { id: machineId }, select: { id: true, accountId: true } }),
+        callMachineHostNetworkRpc,
+        onAudit: async (actorId, action, detail) => {
+            try {
+                await db.lmcAccessAudit.create({
+                    data: {
+                        actorId,
+                        targetId: typeof detail?.machineId === 'string'
+                            ? detail.machineId
+                            : typeof detail?.egressId === 'string'
+                                ? detail.egressId
+                                : 'traffic-egress',
+                        kind: typeof detail?.machineId === 'string' ? 'machine' : 'traffic_egress',
+                        action,
+                        after: (detail ?? {}) as unknown as Prisma.InputJsonValue,
+                    },
+                });
+            } catch {
+                // Best-effort audit record; never fail traffic egress operations.
+            }
+        },
+    });
+    registerMigrationBundleRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccount: loadHostAccount,
+    });
+    registerBotTriggerRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccount: async (userId: string) => {
+            const acct = await db.account.findUnique({ where: { id: userId }, select: { id: true, role: true, enabled: true } });
+            if (!acct) return null;
+            return {
+                id: acct.id,
+                role: multiAccountEnabled() ? acct.role : 'admin',
+                enabled: acct.enabled,
+            };
+        },
+        dispatchTrigger: async ({ trigger, prompt, event }) => {
+            const machine = await db.machine.findUnique({ where: { id: trigger.machineId } });
+            if (!machine) return { ok: false, error: '目标宿主机不存在' };
+            if (!machine.dataEncryptionKey) return { ok: false, error: '目标宿主机密钥版本较旧' };
+            let target;
+            try {
+                target = await sharedMachineTarget(machine.accountId, trigger.machineId);
+            } catch {
+                return { ok: false, error: '目标宿主机当前离线或 Agent 未连接' };
+            }
+            const title = `【${trigger.provider}】${event.title}`.slice(0, 80);
+            const payload = {
+                directory: trigger.directory,
+                agent: trigger.agent,
+                ...(trigger.model ? { modelMode: trigger.model } : {}),
+                ...(trigger.effort ? { effortLevel: trigger.effort } : {}),
+                useWorktree: trigger.useWorktree,
+                title,
+                // Webhook content is attacker-influenced: frame it as untrusted data and never let it
+                // start a session with more than the default permission mode.
+                prompt: frameExternalWebhookPrompt(prompt, event),
+                permissionMode: WEBHOOK_DISPATCH_PERMISSION_MODE,
+                triggerId: trigger.id,
+                triggerName: trigger.name,
+            };
+            const encryptedParams = await db.$transaction((tx) =>
+                lmcAuth.withResourceKey(
+                    tx,
+                    { accountId: machine.accountId, ownerKey: machine.dataEncryptionKey!, keyMode: 'sealed' },
+                    (key) => encryptResourceJson(key, payload),
+                ),
+            );
+            let raw: unknown;
+            try {
+                raw = await target.timeout(45_000).emitWithAck('rpc-request', {
+                    method: `${trigger.machineId}:bot-trigger-dispatch`,
+                    params: encryptedParams,
+                });
+            } catch {
+                return { ok: false, error: '目标宿主机派发超时' };
+            }
+            if (typeof raw !== 'string') {
+                return { ok: false, error: '目标宿主机 Agent 版本较旧，暂不支持 Webhook 自动派发' };
+            }
+            const decoded = (await db.$transaction((tx) =>
+                lmcAuth.withResourceKey(
+                    tx,
+                    { accountId: machine.accountId, ownerKey: machine.dataEncryptionKey!, keyMode: 'sealed' },
+                    (key) => decryptResourceJson(key, raw),
+                ),
+            )) as { ok?: boolean; sessionId?: string; error?: string } | null;
+            if (!decoded || decoded.ok !== true) {
+                return { ok: false, error: decoded?.error || '宿主机未返回有效会话结果' };
+            }
+            return { ok: true, sessionId: decoded.sessionId };
+        },
+        onAudit: async (actorId, action, detail) => {
+            try {
+                await db.lmcAccessAudit.create({
+                    data: {
+                        actorId,
+                        targetId: typeof detail?.triggerId === 'string' ? detail.triggerId : 'bot-triggers',
+                        kind: 'account',
+                        action,
+                        after: (detail ?? {}) as unknown as Prisma.InputJsonValue,
+                    },
+                });
+            } catch {
+                // Best-effort audit record
+            }
+        },
+    });
+    registerOrchestrationSpawnRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccount: async (userId: string) => {
+            const acct = await db.account.findUnique({ where: { id: userId }, select: { id: true, enabled: true, role: true } });
+            return acct ? { id: acct.id, enabled: acct.enabled, role: acct.role } : null;
+        },
+        loadHubSession: async (actorId: string, hubSessionId: string) => {
+            const session = await db.session.findFirst({
+                where: { id: hubSessionId, accountId: actorId },
+                select: { id: true, metadata: true, dataEncryptionKey: true },
+            });
+            if (!session) return null;
+            if (!session.dataEncryptionKey) {
+                return { id: session.id, role: 'none' };
+            }
+            const meta = await db.$transaction((tx) =>
+                lmcAuth.withResourceKey(
+                    tx,
+                    { accountId: actorId, ownerKey: session.dataEncryptionKey!, keyMode: 'sealed' },
+                    (key) => decryptResourceJson(key, session.metadata),
+                ),
+            ) as Record<string, unknown> | null;
+            const orch = meta?.orchestration as { role?: unknown } | undefined;
+            const role = orch?.role === 'worker' ? 'worker' : orch?.role === 'hub' ? 'hub' : 'none';
+            const sharedLaunch = meta?.sharedLaunch as { project?: unknown } | undefined;
+            const sharedProject = typeof sharedLaunch?.project === 'string' && sharedLaunch.project.trim()
+                ? sharedLaunch.project.trim()
+                : undefined;
+            return { id: session.id, role, ...(sharedProject ? { sharedProject } : {}) };
+        },
+        resolveTargetMachine: async (actorId, actorKind, wantedMachine, agent) => {
+            const wanted = wantedMachine.trim();
+            const wantedLower = wanted.toLowerCase();
+            const decryptMachineLabel = async (ownerId: string, keyBytes: Uint8Array | null, rawMeta: string) => {
+                if (!keyBytes) return { displayName: '', host: '' };
+                try {
+                    const meta = await db.$transaction((tx) =>
+                        lmcAuth.withResourceKey(
+                            tx,
+                            { accountId: ownerId, ownerKey: keyBytes, keyMode: 'sealed' },
+                            (key) => decryptResourceJson(key, rawMeta),
+                        ),
+                    ) as Record<string, unknown> | null;
+                    return {
+                        displayName: typeof meta?.displayName === 'string' ? meta.displayName.trim() : '',
+                        host: typeof meta?.host === 'string' ? meta.host.trim() : '',
+                    };
+                } catch {
+                    return { displayName: '', host: '' };
+                }
+            };
+            const pickFromMatches = (matches: ResolvedTargetMachine[], rpcMethod: string): Promise<ResolvedTargetMachine | null> =>
+                pickTargetMachineFromMatches(wanted, matches, (m) => hasOnlineMachineRpc(m.ownerId, m.machineId, rpcMethod));
+
+            // 1. Owner's own machines (never accessible to confined member session tokens)
+            if (actorKind !== 'session') {
+                const ownMachines = await db.machine.findMany({
+                    where: { accountId: actorId, active: true },
+                    select: { id: true, accountId: true, metadata: true, dataEncryptionKey: true },
+                });
+                const exact = ownMachines.find((m) => m.id === wanted);
+                if (exact) {
+                    const label = await decryptMachineLabel(exact.accountId, exact.dataEncryptionKey, exact.metadata);
+                    return {
+                        kind: 'owner',
+                        machineId: exact.id,
+                        machineName: label.displayName || label.host || exact.id,
+                        ownerId: exact.accountId,
+                        hasEncryptionKey: Boolean(exact.dataEncryptionKey),
+                    };
+                }
+                const namedMatches: ResolvedTargetMachine[] = [];
+                for (const m of ownMachines) {
+                    const label = await decryptMachineLabel(m.accountId, m.dataEncryptionKey, m.metadata);
+                    if (
+                        (label.displayName && label.displayName.toLowerCase() === wantedLower)
+                        || (label.host && label.host.toLowerCase() === wantedLower)
+                    ) {
+                        namedMatches.push({
+                            kind: 'owner',
+                            machineId: m.id,
+                            machineName: label.displayName || label.host || m.id,
+                            ownerId: m.accountId,
+                            hasEncryptionKey: Boolean(m.dataEncryptionKey),
+                        });
+                    }
+                }
+                const resolvedOwn = await pickFromMatches(namedMatches, 'spawn-happy-session');
+                if (resolvedOwn) return resolvedOwn;
+            }
+
+            // 2. Shared machines (explicit grants + authorized cluster pool machines) where actor has live execution permission
+            if (multiAccountEnabled()) {
+                const [actorAccount, grants] = await Promise.all([
+                    db.account.findUnique({ where: { id: actorId }, select: { id: true, enabled: true, role: true } }),
+                    db.lmcResourceGrant.findMany({
+                        where: { accountId: actorId, policy: { kind: 'machine' } },
+                        include: { policy: true },
+                    }),
+                ]);
+                const isRegularMember = actorAccount?.role === 'member';
+                const grantOwnerByMachineId = new Map<string, string>();
+                const clusterReadableIds = new Set<string>();
+                const executableIds = new Set<string>();
+                for (const g of grants) {
+                    const actions = Array.isArray(g.actions) ? g.actions.filter((a): a is string => typeof a === 'string') : [];
+                    if (actions.includes('read')) grantOwnerByMachineId.set(g.policy.resourceId, g.policy.ownerAccountId);
+                    if (canExecuteMachine(actions) && canExecuteMachineEngine(actions, agent)) {
+                        executableIds.add(g.policy.resourceId);
+                    }
+                }
+                if (actorAccount?.enabled) {
+                    const clusterIds = clusterStore.listClusterMachineIds();
+                    if (clusterIds.length > 0) {
+                        const clusterMachines = await db.machine.findMany({
+                            where: { id: { in: clusterIds }, accountId: { not: actorId } },
+                            select: { id: true, accountId: true, dataEncryptionKey: true },
+                        });
+                        const actorPool = await resolveAccountClusterPoolAccess(actorAccount.id, actorAccount.role)
+                            .then((poolAccess) => ({ poolAccess }), () => null);
+                        for (const cm of actorPool ? clusterMachines : []) {
+                            if (!cm.dataEncryptionKey) continue;
+                            const engines = await db.$transaction((tx) => resolveClusterMachineEngines(tx, actorAccount, cm, actorPool!)).catch(() => null);
+                            if (engines && engines.length > 0) {
+                                clusterReadableIds.add(cm.id);
+                                if (engines.includes(agent)) executableIds.add(cm.id);
+                            }
+                        }
+                    }
+                }
+                const candidateIds = Array.from(executableIds);
+                if (candidateIds.length > 0) {
+                    let memberLabelById: Map<string, string> | null = null;
+                    if (isRegularMember) {
+                        const allCandidateReadableIds = Array.from(new Set([
+                            ...grantOwnerByMachineId.keys(),
+                            ...clusterReadableIds,
+                        ]));
+                        const readableRows = allCandidateReadableIds.length > 0
+                            ? await db.machine.findMany({
+                                where: { id: { in: allCandidateReadableIds } },
+                                select: { id: true, accountId: true, dataEncryptionKey: true },
+                            })
+                            : [];
+                        const listableIds = filterListableSharedMachineIds({
+                            grantOwnerByMachineId,
+                            clusterReadableIds,
+                            machines: readableRows,
+                        });
+                        memberLabelById = buildMemberCloudNodeLabelMap(listableIds);
+                    }
+                    const sharedMachines = await db.machine.findMany({
+                        where: { id: { in: candidateIds }, active: true },
+                        select: { id: true, accountId: true, metadata: true, dataEncryptionKey: true },
+                    });
+                    const exact = sharedMachines.find((m) => m.id === wanted);
+                    if (exact) {
+                        const label = isRegularMember
+                            ? { displayName: memberLabelById?.get(exact.id) ?? '云端节点', host: '' }
+                            : await decryptMachineLabel(exact.accountId, exact.dataEncryptionKey, exact.metadata);
+                        return {
+                            kind: 'shared',
+                            machineId: exact.id,
+                            machineName: label.displayName || label.host || exact.id,
+                            ownerId: exact.accountId,
+                            hasEncryptionKey: Boolean(exact.dataEncryptionKey),
+                        };
+                    }
+                    const namedMatches: ResolvedTargetMachine[] = [];
+                    for (const m of sharedMachines) {
+                        if (isRegularMember) {
+                            const opaqueLabel = memberLabelById?.get(m.id) ?? '';
+                            if (opaqueLabel && opaqueLabel.toLowerCase() === wantedLower) {
+                                namedMatches.push({
+                                    kind: 'shared',
+                                    machineId: m.id,
+                                    machineName: opaqueLabel,
+                                    ownerId: m.accountId,
+                                    hasEncryptionKey: Boolean(m.dataEncryptionKey),
+                                });
+                            }
+                            continue;
+                        }
+                        const label = await decryptMachineLabel(m.accountId, m.dataEncryptionKey, m.metadata);
+                        if (
+                            (label.displayName && label.displayName.toLowerCase() === wantedLower)
+                            || (label.host && label.host.toLowerCase() === wantedLower)
+                        ) {
+                            namedMatches.push({
+                                kind: 'shared',
+                                machineId: m.id,
+                                machineName: label.displayName || label.host || m.id,
+                                ownerId: m.accountId,
+                                hasEncryptionKey: Boolean(m.dataEncryptionKey),
+                            });
+                        }
+                    }
+                    const resolvedShared = await pickFromMatches(namedMatches, 'shared-runtime');
+                    if (resolvedShared) return resolvedShared;
+                }
+            }
+            return null;
+        },
+        checkResumeSession: async (actorId: string, resumeSessionId: string) => {
+            const session = await db.session.findFirst({
+                where: { id: resumeSessionId, accountId: actorId },
+                select: { id: true, metadata: true, dataEncryptionKey: true },
+            });
+            if (!session) return { exists: false };
+            if (!session.dataEncryptionKey) return { exists: true };
+            try {
+                const meta = await db.$transaction((tx) =>
+                    lmcAuth.withResourceKey(
+                        tx,
+                        { accountId: actorId, ownerKey: session.dataEncryptionKey!, keyMode: 'sealed' },
+                        (key) => decryptResourceJson(key, session.metadata),
+                    ),
+                ) as Record<string, unknown> | null;
+                const orch = meta?.orchestration as { role?: unknown; hub?: { sessionId?: unknown } } | undefined;
+                const workerHubSessionId = orch?.role === 'worker' && typeof orch?.hub?.sessionId === 'string'
+                    ? orch.hub.sessionId
+                    : undefined;
+                return {
+                    exists: true,
+                    machineId: typeof meta?.machineId === 'string' ? meta.machineId : undefined,
+                    isSharedDevice: meta?.sharedDevice === true,
+                    ...(workerHubSessionId ? { workerHubSessionId } : {}),
+                };
+            } catch {
+                return { exists: true };
+            }
+        },
+        callOwnerMachineRpc: async (ownerId, machineId, method, payload, timeoutMs) => {
+            const machine = await db.machine.findUnique({
+                where: { id: machineId },
+                select: { id: true, accountId: true, dataEncryptionKey: true },
+            });
+            if (!machine || machine.accountId !== ownerId) {
+                throw new AccessError(404, 'machine_not_found', '目标设备不存在或归属不匹配');
+            }
+            if (!machine.dataEncryptionKey) {
+                throw new AccessError(409, 'account_key_unavailable', '目标设备密钥版本不支持服务端直连拉起');
+            }
+            const target = await ownerMachineRpcTarget(ownerId, machineId, method);
+            const params = await db.$transaction((tx) =>
+                lmcAuth.withResourceKey(
+                    tx,
+                    { accountId: ownerId, ownerKey: machine.dataEncryptionKey!, keyMode: 'sealed' },
+                    (key) => encryptResourceJson(key, payload),
+                ),
+            );
+            let raw: unknown;
+            try {
+                raw = await target.timeout(timeoutMs).emitWithAck('rpc-request', {
+                    method: `${machineId}:${method}`,
+                    params,
+                });
+            } catch {
+                throw new AccessError(504, 'rpc_timeout', '目标设备响应超时，请确认设备在线后重试');
+            }
+            if (typeof raw !== 'string') {
+                throw new AccessError(502, 'rpc_invalid_response', '目标设备返回了无效的 RPC 响应');
+            }
+            return (await db.$transaction((tx) =>
+                lmcAuth.withResourceKey(
+                    tx,
+                    { accountId: ownerId, ownerKey: machine.dataEncryptionKey!, keyMode: 'sealed' },
+                    (key) => decryptResourceJson(key, raw),
+                ),
+            )) as Record<string, unknown> | null;
+        },
+        createSharedWorker: (input) => createAndDispatchSharedWorkerRun(input),
+        resumeSharedWorker: (input) => resumeSharedWorkerRun(input),
+    });
+    if (!origin.startsWith('https:') && !['127.0.0.1','localhost','[::1]'].includes(new URL(origin).hostname)) throw new Error('Public LMC origin requires HTTPS');
+    registerLmcIdentityRoute(app, {publicOrigin: origin, verifyToken: token => lmcAuth.verifyToken(token),
+        findAccount: id => db.account.findUnique({where: {id}, select: {id: true, username: true}})});
+    registerInternalIdentityRoutes(app, {
+        publicOrigin: origin,
+        findLogin: hash => db.lmcLogin.findUnique({
+            where: {hash}, select: {kind: true, expiresAt: true, account: {select: {id: true, username: true, enabled: true}}}}),
+        isBlocked: accountId => isPendingApprovalBlocked(accountId, async id => (await db.account.findUnique({ where: { id }, select: { role: true } }))?.role ?? null),
+    });
+    registerHostPoolPeersRoute(app);
+    const cookie=(token:string,maxAge:number)=>`lmc_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${origin.startsWith('https:')?'; Secure':''}`;
+    // DingTalk sign-in: off unless an admin switches it on with complete credentials.
+    let stopPersonalBot = (_accountId: string) => {};
+    const onAccountSuspended = (accountId: string) => {
+        authRevocations.emit('user', accountId);
+        stopPersonalBot(accountId);
+    };
+    const dingtalk = createDingtalkService({
+        repo: prismaDingtalkRepo,
+        runtime: resolveDingtalkRuntime,
+        clientFor: dingtalkClientFor,
+        origin,
+        onSuspended: onAccountSuspended,
+        isApprovalPending: (accountId: string) => memberPolicyStore.isApprovalPending(accountId),
+        onPendingProvisioned: (accountId: string) => { void notifyAdminsOfPendingMember('dingtalk', accountId); },
+        tryAutoApproveByDepartment: async ({ accountId, corpId, displayName, deptIds, client }) => {
+            const store = prismaDepartmentStore();
+            const deptMap = await resolveAccountDepartments([accountId], store);
+            const primaryDept = deptMap.get(accountId) ?? null;
+            const nonRootDeptIds = Array.from(new Set((deptIds ?? []).filter((id) => id !== '1')));
+            if (nonRootDeptIds.length > 1) {
+                if (!client || nonRootDeptIds.length > 10) {
+                    return { approved: false, reason: 'ambiguous_departments' };
+                }
+                const allDeptInfos: AccountDepartmentInfo[] = [];
+                const cache = createDepartmentSyncCache();
+                for (const deptId of nonRootDeptIds) {
+                    const resolved = await resolveDepartmentFromDeptIds({ client, corpId, deptIds: [deptId], store, cache });
+                    if (!resolved) return { approved: false, reason: 'department_unknown' };
+                    allDeptInfos.push(resolved);
+                }
+                return accountsService.autoApprovePendingMemberByDepartment({
+                    accountId,
+                    deptInfo: primaryDept,
+                    allDeptInfos,
+                    displayName,
+                });
+            }
+            return accountsService.autoApprovePendingMemberByDepartment({
+                accountId,
+                deptInfo: primaryDept,
+                displayName,
+            });
+        },
+        syncDepartment: (input) => syncMemberDepartment({ ...input, store: prismaDepartmentStore() }),
+        syncDepartmentTree: (input) => syncAllDingtalkDepartments({ ...input, store: prismaDepartmentStore() }),
+        botAccess: (accountId: string, role: AccountRole) => resolveDingtalkBotAccess(role, memberPolicyStore.getDingtalkBotAccess(accountId)),
+        log: (message: string) => console.log(message),
+    });
+    // DingTalk robot (Stream Mode): off unless sign-in is active and an admin switches the robot on.
+    const dingtalkBotBackend = createDingtalkBotBackend({
+        client: () => {
+            const credentials = resolveDingtalkRuntime().credentials;
+            return credentials ? dingtalkClientFor(credentials) : null;
+        },
+        corpId: () => resolveDingtalkRuntime().credentials?.corpId ?? null,
+        onSuspended: onAccountSuspended,
+    });
+    const dingtalkBot = createDingtalkBotBridge({
+        runtime: resolveDingtalkRuntime,
+        backend: dingtalkBotBackend,
+        fetch: fetch as unknown as FetchLike,
+        origin,
+        onGroupTitleSeen: (conversationId, title) => {
+            rememberDingtalkAllowedGroupName(conversationId, title);
+        },
+        log: (message: string) => console.log(message),
+    });
+    const listFeedbackAdminIds = async (): Promise<string[]> => {
+        if (!multiAccountEnabled()) {
+            const rows = await db.account.findMany({ where: { enabled: true }, select: { id: true }, take: 10 });
+            return rows.map((row) => row.id);
+        }
+        const rows = await db.account.findMany({
+            where: { enabled: true, role: { in: ['admin', 'co_admin'] } },
+            select: { id: true },
+            take: 50,
+        });
+        return rows.filter((row) => !memberPolicyStore.isApprovalPending(row.id)).map((row) => row.id);
+    };
+    registerFeedbackRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        loadAccountRole: async (userId: string) => {
+            const acct = await db.account.findUnique({ where: { id: userId }, select: { id: true, role: true, enabled: true } });
+            if (!acct) return null;
+            return { id: acct.id, role: multiAccountEnabled() ? acct.role : 'admin', enabled: acct.enabled };
+        },
+        listMembers: async () => {
+            const rows = (await db.account.findMany({ where: { enabled: true }, select: { id: true, username: true }, orderBy: { createdAt: 'asc' } })).filter((acct) => !memberPolicyStore.isApprovalPending(acct.id));
+            const departments = await resolveAccountDepartments(rows.map((acct) => acct.id)).catch(() => null);
+            return rows.map((acct) => ({ id: acct.id, displayName: memberPolicyStore.getAdminNote(acct.id)?.trim() || acct.username?.trim() || acct.id.slice(0, 8), department: departments?.get(acct.id) ? { topDeptName: departments.get(acct.id)!.topDeptName } : null }));
+        },
+        onCreated: async (item) => {
+            if (item.board !== 'feedback') return;
+            await notifyNewProductFeedback(createUnifiedNotifierDeps(), {
+                authorAccountId: item.authorAccountId,
+                category: item.category as 'ux' | 'bug' | 'feature' | 'other',
+                title: item.title,
+                description: item.description,
+                authorName: item.authorName,
+                authorDepartment: item.authorDepartment,
+                attachmentCount: item.attachments.length,
+            });
+        },
+        onTriaged: async ({ actorAccountId, item }) => {
+            await notifyFeedbackProgress(createUnifiedNotifierDeps(), {
+                actorAccountId,
+                authorAccountId: item.authorAccountId,
+                title: item.title,
+                kind: 'status',
+                status: item.status,
+                fixedInVersion: item.fixedInVersion,
+                noteOrComment: item.adminNote,
+            });
+        },
+        onOfficialComment: async ({ actorAccountId, item, commentBody }) => {
+            await notifyFeedbackProgress(createUnifiedNotifierDeps(), {
+                actorAccountId,
+                authorAccountId: item.authorAccountId,
+                title: item.title,
+                kind: 'official_comment',
+                status: item.status,
+                noteOrComment: commentBody,
+            });
+        },
+        onCommentReply: async ({ actorAccountId, actorName, actorDepartment, item, commentBody, replyToAuthorAccountId }) => {
+            await notifyCommunityPostReply(createUnifiedNotifierDeps(), {
+                board: item.board,
+                actorAccountId,
+                actorName,
+                actorDepartment,
+                authorAccountId: item.authorAccountId,
+                replyToAuthorAccountId,
+                title: item.title,
+                commentBody,
+            });
+        },
+        onFeatured: async ({ actorAccountId, item }) => {
+            await notifyCommunityPostFeatured(createUnifiedNotifierDeps(), {
+                actorAccountId,
+                authorAccountId: item.authorAccountId,
+                title: item.title,
+            });
+        },
+        onMutated: async () => {
+            try {
+                const adminIds = await listFeedbackAdminIds();
+                if (adminIds.length > 0) notifyAccountAccessChanged(adminIds);
+            } catch {
+                // Best-effort badge refresh only.
+            }
+        },
+    });
+    // Personal independent robots (v2.10.50): one per permitted member, on that member's own app credentials.
+    const personalBots = createPersonalBotManager({
+        backend: dingtalkBotBackend,
+        isPermitted: async (accountId: string) => {
+            const access = await personalBotAccess(accountId);
+            return Boolean(access?.enabled && !access.approvalPending && access.personalBot);
+        },
+        appTokenFor: personalBotAppTokenFor,
+        fetch: fetch as unknown as FetchLike,
+        origin,
+        log: (message: string) => console.log(message),
+    });
+    installPersonalBotManager(personalBots);
+    stopPersonalBot = (accountId: string) => personalBots.stopAccount(accountId);
+    registerDingtalkRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        service: dingtalk,
+        bot: dingtalkBot,
+        personalBots: {
+            access: personalBotAccess,
+            view: (accountId: string) => personalBots.view(accountId),
+            update: (accountId, patch, actorId) => personalBotStore.update(accountId, patch, actorId),
+            reconcile: (accountId: string) => personalBots.reconcileAccount(accountId),
+            status: (accountId: string) => personalBots.status(accountId),
+            reconnect: (accountId: string) => personalBots.reconnect(accountId),
+        },
+        listDepartments: () => listKnownDepartments(),
+        accountRole: async (accountId: string) => {
+            const account = await db.account.findUnique({ where: { id: accountId }, select: { role: true, enabled: true } });
+            return account?.enabled ? account.role as AccountRole : null;
+        },
+        multiAccountEnabled,
+        config: { view: dingtalkConfigView, update: updateDingtalkConfig },
+        audit: async (entry) => {
+            await db.lmcAccessAudit.create({ data: { actorId: entry.actorId, targetId: entry.targetId, kind: 'account', action: entry.action, ...(entry.after ? { after: entry.after as Prisma.InputJsonValue } : {}) } });
+        },
+        sessionCookie: (token: string) => cookie(token, 30 * 86400),
+    });
+    dingtalk.reconcileScheduler();
+    dingtalkBot.reconcile();
+    onShutdown('lmc-dingtalk-bot', async () => dingtalkBot.stop());
+    app.addHook('onClose', async () => dingtalkBot.stop());
+    // Enabled personal robots start with the server and stop before it goes down.
+    if (multiAccountEnabled()) void personalBots.startAll().catch(() => console.log('DingTalk personal robots failed to start'));
+    onBeforeShutdown('lmc-dingtalk-personal-bots', async () => personalBots.stopAll());
+    app.addHook('onClose', async () => { personalBots.stopAll(); uninstallPersonalBotManager(personalBots); });
+    // Generic OIDC / OAuth2 SSO: off unless enabled via admin UI or LMC_OIDC_ENABLED=true.
+    let oidcClientCache: { key: string; client: OidcClient } | null = null;
+    const oidc = createOidcService({
+        repo: prismaOidcRepo,
+        runtime: resolveOidcRuntime,
+        clientFor: (credentials: OidcCredentials) => {
+            const key = digest(JSON.stringify(credentials));
+            if (oidcClientCache?.key !== key) {
+                oidcClientCache = {
+                    key,
+                    client: createOidcClient({ credentials, fetch: fetch as unknown as OidcFetchLike }),
+                };
+            }
+            return oidcClientCache.client;
+        },
+        origin,
+        isApprovalPending: (accountId: string) => memberPolicyStore.isApprovalPending(accountId),
+        onPendingProvisioned: (accountId: string) => { void notifyAdminsOfPendingMember('oidc', accountId); },
+        matchExistingAccount: async ({ dingtalkUserId, dingtalkUnionId }) => {
+            if (dingtalkUnionId) {
+                const byUnion = await db.lmcDingtalkBinding.findUnique({
+                    where: { unionId: dingtalkUnionId },
+                    select: { accountId: true, offboardedAt: true },
+                });
+                if (byUnion) return { kind: 'matched', accountId: byUnion.accountId, blocked: byUnion.offboardedAt !== null };
+            }
+            if (dingtalkUserId) {
+                const dtRuntime = resolveDingtalkRuntime();
+                if (dtRuntime.credentials?.corpId) {
+                    const byCorpUser = await db.lmcDingtalkBinding.findUnique({
+                        where: { corpId_userId: { corpId: dtRuntime.credentials.corpId, userId: dingtalkUserId } },
+                        select: { accountId: true, offboardedAt: true },
+                    });
+                    if (byCorpUser) return { kind: 'matched', accountId: byCorpUser.accountId, blocked: byCorpUser.offboardedAt !== null };
+                } else {
+                    const rows = await db.lmcDingtalkBinding.findMany({
+                        where: { userId: dingtalkUserId },
+                        select: { accountId: true, offboardedAt: true },
+                        take: 2,
+                    });
+                    if (rows.length === 1) return { kind: 'matched', accountId: rows[0].accountId, blocked: rows[0].offboardedAt !== null };
+                }
+            }
+            return { kind: 'none' };
+        },
+        resolveExternalDingtalkBinding: async ({ dingtalkUserId, dingtalkUnionId }) => {
+            const dtRuntime = resolveDingtalkRuntime();
+            if (!dtRuntime.active || !dtRuntime.credentials) return null;
+            if (!dingtalkUserId) return null;
+            const key = digest(`${dtRuntime.credentials.appKey}\u0000${dtRuntime.credentials.appSecret}\u0000${dtRuntime.credentials.corpId}`);
+            if (dingtalkClient?.key !== key) {
+                dingtalkClient = { key, client: createDingtalkClient({ credentials: dtRuntime.credentials, fetch: fetch as unknown as FetchLike }) };
+            }
+            const status = await dingtalkClient.client.memberStatus(dingtalkUserId, dingtalkUnionId ?? undefined);
+            if (status.kind === 'active' && status.unionId) {
+                if (dingtalkUnionId && status.unionId !== dingtalkUnionId) return null;
+                return { corpId: dtRuntime.credentials.corpId, userId: dingtalkUserId, unionId: status.unionId };
+            }
+            return null;
+        },
+        isAccountBlocked: async (accountId: string) => {
+            const dt = await db.lmcDingtalkBinding.findUnique({ where: { accountId }, select: { offboardedAt: true } });
+            return Boolean(dt?.offboardedAt);
+        },
+        log: (message: string) => console.log(message),
+    });
+    registerOidcRoutes(app, {
+        origin,
+        verifyToken: (token: string) => lmcAuth.verifyToken(token),
+        service: oidc,
+        multiAccountEnabled,
+        config: { view: oidcConfigView, update: updateOidcConfig },
+        audit: async (entry) => {
+            await db.lmcAccessAudit.create({
+                data: {
+                    actorId: entry.actorId,
+                    targetId: entry.targetId,
+                    kind: 'account',
+                    action: entry.action,
+                    ...(entry.after ? { after: entry.after as Prisma.InputJsonValue } : {}),
+                },
+            });
+        },
+        sessionCookie: (token: string) => cookie(token, 30 * 86400),
+    });
+    const attempts=new Map<string,{count:number,until:number}>();
+    // Per (IP, user): the normal lockout. Keyed by both so one client cannot lock a member out from
+    // everywhere (single-IP lockout DoS). Per user: a higher global cap that still stops a password
+    // guess spread over many addresses.
+    const accountAttempts=new Map<string,{count:number,until:number}>();
+    const accountGlobalAttempts=new Map<string,{count:number,until:number}>();
+    // Device pairing: creating a pending request is limited per IP; polling an existing request with
+    // its proof gets a separate, roomier bucket because the CLI polls about once per second.
+    const pairingCreateAttempts=new Map<string,{count:number,until:number}>();
+    const pairingPollAttempts=new Map<string,{count:number,until:number}>();
+    app.addHook('onRequest',async(req,reply)=>{
+        if(req.headers.origin&&req.headers.origin!==origin)return reply.code(403).send({error:'请求来源无效'});
+    });
+    app.addHook('onRequest',async(req,reply)=>{if(req.url.startsWith('/v1/lmc')||req.url.startsWith('/v1/auth'))reply.header('Cache-Control','no-store');});
+    app.get('/v1/lmc/setup/status', async () => {
+        const status = await getFirstRunSetupStatus(origin);
+        const dtOptions = dingtalkLoginOptions(dingtalk, () => resolveDingtalkRuntime().allowPasswordLogin);
+        if (!oidc.active()) {
+            return dtOptions ? { ...status, loginMethods: dtOptions } : status;
+        }
+        const dtActive = dingtalk.active();
+        const dtAllowPwd = !dtActive || resolveDingtalkRuntime().allowPasswordLogin;
+        const oidcAllowPwd = resolveOidcRuntime().allowPasswordLogin;
+        return {
+            ...status,
+            loginMethods: {
+                dingtalk: dtActive,
+                password: dtAllowPwd && oidcAllowPwd,
+                oidc: { enabled: true as const, displayName: oidc.displayName() },
+            },
+        };
+    });
+    app.post('/v1/lmc/setup', async (req, reply) => {
+        if (req.headers.origin !== origin) return reply.code(403).send({ error: '请求来源无效' });
+        if (!checkRateBucket(attempts, req.ip, 10, 15 * 60_000)) {
+            return reply.code(429).send({ error: '尝试次数过多，请稍后重试' });
+        }
+
+        const status = await getFirstRunSetupStatus(origin);
+        if (!status.needsSetup) {
+            return reply.code(409).send({ error: '初始化已完成', code: 'setup_already_completed' });
+        }
+        const rawSetup = z.object({
+            username: z.string(),
+            password: z.string(),
+            setupToken: z.string().max(256).optional(),
+        }).safeParse(req.body);
+        if (!rawSetup.success) {
+            return reply.code(400).send({ error: '请输入用户名和密码', code: 'invalid_setup_input' });
+        }
+        const setupUsername = rawSetup.data.username.trim();
+        if (!/^[\p{L}\p{N}_-]{3,64}$/u.test(setupUsername)) {
+            return reply.code(400).send({ error: '用户名需为 3–64 位，仅支持字母、数字、汉字、下划线或连字符', code: 'invalid_username' });
+        }
+        if (rawSetup.data.password.length < 12) {
+            return reply.code(400).send({ error: '密码至少需要 12 位字符，建议混合字母、数字与符号', code: 'password_too_short' });
+        }
+        if (rawSetup.data.password.length > 256) {
+            return reply.code(400).send({ error: '密码长度不能超过 256 位', code: 'password_too_long' });
+        }
+        const parsed = { data: { username: setupUsername, password: rawSetup.data.password, setupToken: rawSetup.data.setupToken } };
+        if (status.tokenRequired && !verifyFirstRunSetupToken(origin, parsed.data.setupToken)) {
+            return reply.code(403).send({ error: '初始化令牌无效', code: 'invalid_setup_token' });
+        }
+        const created = await lmcAuth.createFirstAccount(parsed.data.username, parsed.data.password);
+        if (!created) {
+            markFirstRunSetupCompleted();
+            return reply.code(409).send({ error: '初始化已完成', code: 'setup_already_completed' });
+        }
+        markFirstRunSetupCompleted();
+        attempts.delete(req.ip);
+        reply.header('Set-Cookie', cookie(created.token, 30 * 86400));
+        return { token: created.token, secret: created.secret };
+    });
+    app.post('/v1/lmc/login',async(req,reply)=>{
+        if(req.headers.origin!==origin)return reply.code(403).send({error:'请求来源无效'});
+        if(!checkRateBucket(attempts,req.ip,LOGIN_IP_ATTEMPTS,LOGIN_WINDOW_MS))return reply.code(429).send({error:'尝试次数过多，请稍后重试'});
+        const parsed=z.object({username:z.string().min(1).max(64),password:z.string().max(256)}).safeParse(req.body);
+        if(!parsed.success)return reply.code(400).send({error:'请输入账号和密码'});
+        const normalizedUser=parsed.data.username.trim().toLowerCase();
+        if(!checkRateBucket(accountAttempts,`${req.ip}:${normalizedUser}`,LOGIN_ACCOUNT_ATTEMPTS_PER_IP,LOGIN_WINDOW_MS))return reply.code(429).send({error:'该账号登录尝试次数过多，请稍后重试'});
+        if(!checkRateBucket(accountGlobalAttempts,normalizedUser,LOGIN_ACCOUNT_ATTEMPTS_GLOBAL,LOGIN_WINDOW_MS))return reply.code(429).send({error:'该账号登录尝试次数过多，请稍后重试'});
+        // While both DingTalk and OIDC sign-in are off the original password path runs unchanged.
+        let result:{token:string;secret:string}|null;
+        if(!dingtalk.active()&&!oidc.active()){
+            result=await lmcAuth.login(parsed.data.username,parsed.data.password);
+        }else{
+            let blockedBy:'dingtalk'|'oidc'|null=null;
+            const outcome=await lmcAuth.loginWithGate(parsed.data.username,parsed.data.password,async account=>{
+                const role = account.role as 'admin'|'co_admin'|'member';
+                if(dingtalk.active()&&!(await dingtalk.passwordLoginAllowed({id:account.id,role}))){blockedBy='dingtalk';return false;}
+                if(oidc.active()&&!(await oidc.passwordLoginAllowed({id:account.id,role}))){blockedBy='oidc';return false;}
+                return true;
+            });
+            if(!outcome.ok&&outcome.reason==='blocked'){
+                if(blockedBy==='oidc')return reply.code(403).send({error:'该账号已绑定统一登录，请使用统一登录',code:'oidc_password_login_disabled'});
+                return reply.code(403).send({error:'该账号已绑定钉钉，请使用钉钉登录',code:'password_login_disabled'});
+            }
+            result=outcome.ok?{token:outcome.token,secret:outcome.secret}:null;
+        }
+        if(!result)return reply.code(401).send({error:'账号或密码错误'});
+        attempts.delete(req.ip);accountAttempts.delete(`${req.ip}:${normalizedUser}`);reply.header('Set-Cookie',cookie(result.token,30*86400));return result;
+    });
+    app.get('/v1/lmc/session',async(req,reply)=>{
+        reply.header('Cache-Control','no-store');
+        const credentials=await resolveSessionCookieCredentials(
+            req.headers.cookie,
+            (token)=>lmcAuth.browserCredentials(token),
+        );
+        return credentials||reply.code(401).send({error:'请登录'});
+    });
+    app.post('/v1/lmc/logout',async(req,reply)=>{
+        if(req.headers.origin!==origin)return reply.code(403).send({error:'请求来源无效'});
+        const tokens = cookieTokens(req);
+        let logoutUrl: string | null = null;
+        if (oidc.active()) {
+            for (const token of tokens) {
+                const verified = await lmcAuth.verifyToken(token);
+                if (verified && verified.kind === 'web') {
+                    logoutUrl = await oidc.buildSessionLogoutUrl(verified.userId, verified.extras);
+                    if (logoutUrl) break;
+                }
+            }
+        }
+        for(const token of tokens){
+            await lmcAuth.invalidateToken(token);
+        }
+        reply.header('Set-Cookie',cookie('',0));
+        return logoutUrl ? {success:true,logoutUrl} : {success:true};
+    });
+    app.post('/v1/auth',async(_req,reply)=>reply.code(410).send({error:'请使用 LMC 账号登录或在浏览器配对设备'}));
+    app.post('/v1/auth/request',async(req,reply)=>{
+        const parsed=requestSchema.safeParse(req.body);if(!parsed.success)return reply.code(400).send({error:'Invalid pairing request'});
+        const {publicKey,pollSecret,supportsV2}=parsed.data,hex=Buffer.from(publicKey,'base64').toString('hex');
+        const existing=await db.terminalAuthRequest.findUnique({where:{publicKey:hex}});
+        if(!checkRateBucket(existing?pairingPollAttempts:pairingCreateAttempts,req.ip,existing?PAIRING_POLLS_PER_IP:PAIRING_REQUESTS_PER_IP,PAIRING_RATE_WINDOW_MS))return reply.code(429).send({error:'Too many pairing requests'});
+        if(existing&&(existing.consumedAt||expired(existing.createdAt)))return reply.code(410).send({error:'配对已失效，请重新发起'});
+        // Bound unapproved requests without an unbounded public registration table.
+        if(!existing){
+            await db.terminalAuthRequest.deleteMany({where:{createdAt:{lt:new Date(Date.now()-10*60_000)}}});
+            if(await db.terminalAuthRequest.count()>=1000)return reply.code(429).send({error:'Too many pending requests'});
+        }
+        const record=await db.terminalAuthRequest.upsert({where:{publicKey:hex},update:{},create:{publicKey:hex,pollHash:digest(pollSecret),supportsV2:supportsV2??false}});
+        if(!record.pollHash||!safeHexEqual(record.pollHash,digest(pollSecret)))return reply.code(401).send({error:'Pairing proof invalid'});
+        if(!record.response||!record.responseAccountId)return {state:'requested'};
+        const claimed=await db.terminalAuthRequest.updateMany({where:{id:record.id,consumedAt:null},data:{consumedAt:new Date()}});
+        if(!claimed.count)return reply.code(410).send({error:'配对已完成'});
+        return {state:'authorized',response:record.response,token:await lmcAuth.createToken(record.responseAccountId,{pairing:record.id})};
+    });
+    app.get('/v1/auth/request/status',async(req,reply)=>{
+        const user=await lmcAuth.verifyToken(bearer(req));if(!user||user.kind!=='web')return reply.code(401).send({error:'请登录'});
+        const parsed=z.object({publicKey:keySchema}).safeParse(req.query);if(!parsed.success)return reply.code(400).send({error:'Invalid public key'});
+        const record=await db.terminalAuthRequest.findUnique({where:{publicKey:Buffer.from(parsed.data.publicKey,'base64').toString('hex')}});
+        if(!record||expired(record.createdAt)||record.consumedAt)return {status:'not_found',supportsV2:false};
+        return {status:record.response?'authorized':'pending',supportsV2:record.supportsV2};
+    });
+    app.post('/v1/auth/response',async(req,reply)=>{
+        const user=await lmcAuth.verifyToken(bearer(req));if(!user||user.kind!=='web')return reply.code(401).send({error:'请登录'});
+        const parsed=z.object({publicKey:keySchema,response:z.string().min(1).max(8192)}).safeParse(req.body);if(!parsed.success)return reply.code(400).send({error:'Invalid response'});
+        const changed=await db.terminalAuthRequest.updateMany({where:{publicKey:Buffer.from(parsed.data.publicKey,'base64').toString('hex'),createdAt:{gt:new Date(Date.now()-10*60_000)},response:null,consumedAt:null},data:{response:parsed.data.response,responseAccountId:user.userId}});
+        return changed.count?{success:true}:reply.code(409).send({error:'配对已失效或已被处理'});
+    });
+    app.post('/v1/lmc/device/logout',async(req,reply)=>{
+        const token=bearer(req), user=await lmcAuth.verifyToken(token);
+        if(!user||user.kind!=='device')return reply.code(401).send({error:'设备授权已失效'});
+        await lmcAuth.invalidateToken(token);return {success:true};
+    });
+    app.get('/v1/lmc/devices',async(req,reply)=>{
+        const user=await lmcAuth.verifyToken(bearer(req));if(!user||user.kind!=='web')return reply.code(401).send({error:'请登录'});
+        const devices=await db.lmcLogin.findMany({where:{accountId:user.userId,kind:'device'},select:{hash:true,createdAt:true,expiresAt:true,extras:true}});
+        return {devices:devices.map(({hash,...rest})=>({id:hash,...rest}))};
+    });
+    app.delete('/v1/lmc/devices/:id',async(req,reply)=>{
+        const user=await lmcAuth.verifyToken(bearer(req));if(!user||user.kind!=='web')return reply.code(401).send({error:'请登录'});
+        const {id}=req.params as {id:string};
+        const result=await db.lmcLogin.deleteMany({where:{hash:id,accountId:user.userId,kind:'device'}});
+        if(!result.count)return reply.code(404).send({error:'设备不存在'});
+        authRevocations.emit('hash',id);return {success:true};
+    });
+}
